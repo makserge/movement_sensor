@@ -1,0 +1,346 @@
+substitutions:
+  # Ambient light, volts at GPIO3 (BP104 photodiode, 470 kOhm to GND).
+  dark_enter_v: "0.025"       # lamp off: at/below this the room counts as dark
+  dark_exit_v: "0.035"        # lamp off: at/above this it counts as bright again
+  daylight_rise_v: "0.30"     # lamp on: rise above the lamp-lit reading that means daylight
+  daylight_confirm_s: "120"   # ...sustained this long before an auto light goes off
+  settle_s: "12"              # ignore ambient this long after an output change (5 x 2 s average)
+  # Local hours, start inclusive, end exclusive.
+  night_start: "22"           # night: LOW only
+  night_end: "7"
+  morning_start: "7"          # LOW + HIGH windows
+  morning_end: "9"
+  evening_start: "18"
+  evening_end: "22"
+  # Manual modes (touch or Home Assistant).
+  manual_on_idle_s: "1800"    # manual on ends after this long without presence
+  manual_on_max_s: "14400"    # ...or after this long at the latest
+  manual_off_max_s: "3600"    # manual off ends when the room is empty, or after this long
+
+esphome:
+  name: esphome-web-889c5c
+  friendly_name: Movement Sensor
+  min_version: 2026.4.0
+  name_add_mac_suffix: false
+
+esp32:
+  variant: esp32c3
+  framework:
+    type: esp-idf
+
+globals:
+  # 0 = Auto, 1 = Manual On, 2 = Manual Off
+  - id: light_mode
+    type: int
+    restore_value: no
+    initial_value: '0'
+  - id: mode_since
+    type: uint32_t
+    restore_value: no
+    initial_value: '0'
+  # Manual On level: -1 = by time of day, otherwise bit mask (1 = low, 2 = high).
+  - id: manual_mask
+    type: int
+    restore_value: no
+    initial_value: '-1'
+  - id: last_presence
+    type: uint32_t
+    restore_value: no
+    initial_value: '0'
+  # Dark/bright is decided only from lamp-off readings, so the lamp never sees itself.
+  - id: amb_valid
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  - id: amb_dark
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  - id: outputs_changed
+    type: uint32_t
+    restore_value: no
+    initial_value: '0'
+  # Lowest settled reading while the lamp is on; daylight shows as a rise above it.
+  - id: lit_ref
+    type: float
+    restore_value: no
+    initial_value: 'NAN'
+  - id: bright_run
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  - id: bright_since
+    type: uint32_t
+    restore_value: no
+    initial_value: '0'
+
+logger:
+  level: DEBUG
+
+api:
+  reboot_timeout: 0s          # keep working when Home Assistant is away
+
+captive_portal:
+
+ota:
+  - platform: esphome
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  ap:
+    ssid: "MovementSensor"
+
+time:
+  - platform: sntp
+    id: sntp_time
+    timezone: "Europe/Berlin"
+  - platform: homeassistant   # fallback clock if NTP is unreachable
+    id: ha_time
+    timezone: "Europe/Berlin"
+
+interval:
+  - interval: 1s
+    then:
+      - script.execute: evaluate_lights
+
+script:
+  # The only place that decides and writes the light outputs. Runs every second
+  # and on every input change, and can turn lights off as well as on.
+  - id: evaluate_lights
+    then:
+      - lambda: |-
+          const uint32_t now = millis();
+          const bool presence = id(pir_presence).state;
+          if (presence) id(last_presence) = now;
+
+          // Clock: NTP, else Home Assistant. An invalid clock counts as night (LOW only).
+          ESPTime t = id(sntp_time).now();
+          if (!t.is_valid()) t = id(ha_time).now();
+          const int h = t.is_valid() ? (int) t.hour : -1;
+          auto in_win = [h](int from, int to) -> bool {
+            if (h < 0) return false;
+            return from <= to ? (h >= from && h < to) : (h >= from || h < to);
+          };
+          const bool night = h < 0 || in_win(${night_start}, ${night_end});
+          const bool high_window = !night &&
+              (in_win(${morning_start}, ${morning_end}) || in_win(${evening_start}, ${evening_end}));
+
+          // Manual mode expiry (wrap-safe unsigned differences).
+          const uint32_t in_mode = now - id(mode_since);
+          if (id(light_mode) == 1 &&
+              ((!presence && now - id(last_presence) >= ${manual_on_idle_s} * 1000UL) ||
+               in_mode >= ${manual_on_max_s} * 1000UL)) {
+            ESP_LOGI("lights", "manual on expired -> auto");
+            id(light_mode) = 0;
+            id(manual_mask) = -1;
+            id(mode_since) = now;
+          } else if (id(light_mode) == 2 &&
+                     ((!presence && in_mode >= 2000) || in_mode >= ${manual_off_max_s} * 1000UL)) {
+            ESP_LOGI("lights", "manual off released -> auto");
+            id(light_mode) = 0;
+            id(mode_since) = now;
+          }
+
+          // Desired outputs: bit 1 = low, bit 2 = high.
+          int want = 0;
+          const char *why;
+          if (id(light_mode) == 1) {
+            want = id(manual_mask) >= 0 ? id(manual_mask) : (night ? 1 : 3);
+            why = night && id(manual_mask) < 0 ? "manual on, night: low only" : "manual on";
+          } else if (id(light_mode) == 2) {
+            why = "manual off until the room is empty";
+          } else if (!presence) {
+            why = "auto: no motion";
+          } else if (!id(amb_valid)) {
+            why = "auto: waiting for a light reading";
+          } else if (!id(amb_dark)) {
+            why = "auto: bright";
+          } else {
+            want = high_window ? 3 : 1;
+            why = night ? "auto: night, low only" : (high_window ? "auto: dark, low + high" : "auto: dark, low only");
+          }
+
+          // Apply only the difference.
+          const int cur = (id(out_low).state ? 1 : 0) | (id(out_high).state ? 2 : 0);
+          if (want != cur) {
+            if (!(want & 2)) id(out_high).turn_off();
+            if (!(want & 1)) id(out_low).turn_off();
+            if (want & 1) id(out_low).turn_on();
+            if (want & 2) id(out_high).turn_on();
+            id(outputs_changed) = now;
+            id(lit_ref) = NAN;
+            id(bright_run) = false;
+            ESP_LOGI("lights", "%s -> low %s, high %s (hour %d)", why,
+                     want & 1 ? "on" : "off", want & 2 ? "on" : "off", h);
+          }
+
+          // Diagnostics, published only on change.
+          static const char *const MODES[] = {"Auto", "Manual On", "Manual Off"};
+          if (id(light_mode_text).state != MODES[id(light_mode)])
+            id(light_mode_text).publish_state(MODES[id(light_mode)]);
+          std::string reason = why;
+          if (h < 0) reason += " [clock invalid]";
+          else reason += " [" + std::to_string(h) + "h]";
+          if (id(light_reason).state != reason) id(light_reason).publish_state(reason);
+
+  # Touch: lights on -> Manual Off until the room is empty; lights off -> Manual On.
+  - id: handle_touch
+    mode: single              # presses during the 1.5 s lockout are ignored
+    then:
+      - lambda: |-
+          const uint32_t now = millis();
+          if (id(out_low).state || id(out_high).state) {
+            id(light_mode) = 2;
+          } else {
+            id(light_mode) = 1;
+            id(manual_mask) = -1;
+            id(last_presence) = now;
+          }
+          id(mode_since) = now;
+      - script.execute: evaluate_lights
+      - delay: 1500ms
+
+sensor:
+  - platform: adc
+    pin: GPIO3
+    name: "Ambient Light Level"
+    id: ambient_light
+    update_interval: 2s
+    attenuation: 0db            # ~0-0.75 V on the C3: finer steps for the low-light range
+    samples: 16                 # average 16 conversions per reading to cut noise
+    accuracy_decimals: 3
+    filters:
+      - sliding_window_moving_average:
+          window_size: 5
+          send_every: 1
+    on_value:
+      then:
+        - lambda: |-
+            const uint32_t now = millis();
+            if (now - id(outputs_changed) < ${settle_s} * 1000UL) return;
+            if (!id(out_low).state && !id(out_high).state) {
+              // Lamp off: latch dark/bright with hysteresis.
+              if (x <= ${dark_enter_v}) id(amb_dark) = true;
+              else if (x >= ${dark_exit_v}) id(amb_dark) = false;
+              id(amb_valid) = true;
+              return;
+            }
+            if (id(light_mode) != 0) return;
+            // Auto light on: daylight shows as a sustained rise above the lamp-lit reading.
+            if (std::isnan(id(lit_ref)) || x < id(lit_ref)) id(lit_ref) = x;
+            if (x < id(lit_ref) + ${daylight_rise_v}) {
+              id(bright_run) = false;
+            } else if (!id(bright_run)) {
+              id(bright_run) = true;
+              id(bright_since) = now;
+            } else if (now - id(bright_since) >= ${daylight_confirm_s} * 1000UL) {
+              ESP_LOGI("lights", "daylight: %.2f V vs lamp-lit %.2f V -> auto light off", x, id(lit_ref));
+              id(amb_dark) = false;
+              id(bright_run) = false;
+            }
+
+  - platform: wifi_signal
+    name: "WiFi Signal"
+    update_interval: 60s
+
+  - platform: uptime
+    name: "Uptime"
+
+switch:
+  - platform: gpio
+    name: "Low LED Output"
+    id: out_low
+    pin: GPIO8
+    internal: true
+    restore_mode: ALWAYS_OFF
+
+  - platform: gpio
+    name: "High LED Output"
+    id: out_high
+    pin: GPIO10
+    internal: true
+    restore_mode: ALWAYS_OFF
+
+  # Home Assistant controls go through the state machine instead of the GPIOs.
+  - platform: template
+    name: "Low LED Light"
+    restore_mode: DISABLED
+    lambda: return id(out_low).state;
+    turn_on_action:
+      - lambda: |-
+          id(manual_mask) = (id(out_low).state ? 1 : 0) | (id(out_high).state ? 2 : 0) | 1;
+          id(light_mode) = 1;
+          id(mode_since) = id(last_presence) = millis();
+      - script.execute: evaluate_lights
+    turn_off_action:
+      - lambda: |-
+          const int m = id(out_high).state ? 2 : 0;
+          id(manual_mask) = m;
+          id(light_mode) = m ? 1 : 2;
+          id(mode_since) = id(last_presence) = millis();
+      - script.execute: evaluate_lights
+
+  - platform: template
+    name: "High LED Light"
+    restore_mode: DISABLED
+    lambda: return id(out_high).state;
+    turn_on_action:
+      - lambda: |-
+          id(manual_mask) = (id(out_low).state ? 1 : 0) | (id(out_high).state ? 2 : 0) | 2;
+          id(light_mode) = 1;
+          id(mode_since) = id(last_presence) = millis();
+      - script.execute: evaluate_lights
+    turn_off_action:
+      - lambda: |-
+          const int m = id(out_low).state ? 1 : 0;
+          id(manual_mask) = m;
+          id(light_mode) = m ? 1 : 2;
+          id(mode_since) = id(last_presence) = millis();
+      - script.execute: evaluate_lights
+
+binary_sensor:
+  - platform: gpio
+    name: "PIR Motion Sensor"
+    id: pir_presence
+    pin:
+      number: GPIO0
+      mode:
+        input: true
+    filters:
+      - delayed_off: 5min
+    on_press:
+      then:
+        - script.execute: evaluate_lights
+    on_release:
+      then:
+        - script.execute: evaluate_lights
+
+  - platform: gpio
+    name: "Touch Override"
+    id: touch_override
+    pin:
+      number: GPIO1
+      mode:
+        input: true
+    filters:
+      - delayed_on: 250ms
+      - delayed_off: 150ms
+    on_press:
+      then:
+        - script.execute: handle_touch
+
+  - platform: template
+    name: "Ambient Dark"
+    lambda: return id(amb_dark);
+
+text_sensor:
+  - platform: template
+    name: "Light Mode"
+    id: light_mode_text
+    update_interval: never
+
+  - platform: template
+    name: "Light Reason"
+    id: light_reason
+    update_interval: never
