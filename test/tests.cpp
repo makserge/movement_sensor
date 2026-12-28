@@ -23,6 +23,13 @@ static Board ready(double hour, uint32_t boot, float volts = 0.02f) {
   b.run(5);
   return b;
 }
+static Board by_day(double hour, uint32_t boot, float volts) {
+  Board b(hour, boot);
+  b.sun(20);
+  b.room = volts;
+  b.run(5);
+  return b;
+}
 static Board lit(double hour, uint32_t boot) {
   Board b = ready(hour, boot);
   b.pir(true);
@@ -143,7 +150,7 @@ TEST(touch_as_the_lamp_dies) {
   CHECK(b.out() == FULL);
 }
 TEST(ceiling_off_then_stay) {
-  Board b = ready(20, boot, 0.3f);
+  Board b = ready(20, boot, 0.033f);
   b.pir(true);
   b.run(60);
   CHECK(b.out() == OFF && b.light_reason.state == "auto: bright");
@@ -156,7 +163,7 @@ TEST(ceiling_off_then_stay) {
   CHECK(b.out() == FULL);
 }
 TEST(ceiling_off_then_leave) {
-  Board b = ready(20, boot, 0.3f);
+  Board b = ready(20, boot, 0.033f);
   b.pir(true);
   b.run(60);
   b.room = 0.02f;
@@ -168,7 +175,7 @@ TEST(ceiling_off_then_leave) {
   CHECK(b.out() == FULL);
 }
 TEST(ceiling_off_quiet_then_new_motion) {
-  Board b = ready(22, boot, 0.3f);
+  Board b = ready(22, boot, 0.033f);
   b.pir(true);
   b.run(10);
   b.room = 0.02f;
@@ -181,10 +188,10 @@ TEST(ceiling_off_quiet_then_new_motion) {
 }
 TEST(ceiling_off_with_a_fade) {
   for (int fade_ms : {500, 1000, 2000}) {
-    Board b = ready(20, boot, 0.3f);
+    Board b = ready(20, boot, 0.033f);
     b.pir(true);
     b.run(30);
-    for (int i = 0; i < fade_ms; i += 50) { b.room = 0.3f - 0.28f * i / fade_ms; b.step(); }
+    for (int i = 0; i < fade_ms; i += 50) { b.room = 0.033f - 0.013f * i / fade_ms; b.step(); }
     b.room = 0.02f;
     b.run(18);
     CHECK(b.ons == 0);
@@ -198,21 +205,11 @@ TEST(slow_dusk_is_no_drop) {
   for (int i = 0; i < 600; i++) { b.room = 0.3f - 0.28f * i / 600; b.run(1); CHECK(!b.drop_block); }
   CHECK(b.out() == FULL);
 }
-TEST(small_noise_in_the_dark_is_no_drop) {
-  Board b = ready(23, boot);
-  for (int i = 0; i < 400; i++) { b.room = i % 8 < 4 ? 0.012f : 0.03f; b.run(0.25); CHECK(!b.drop_block); }
-  b.pir(true);
-  CHECK(b.out() == LOW);
-}
-TEST(noise_in_the_dark_before_the_first_judgement) {
-  Board b(23, boot);
-  for (int i = 0; i < 40; i++) { b.room = i % 8 < 4 ? 0.012f : 0.03f; b.amb_dark = -1; b.run(0.25); CHECK(!b.drop_block); }
-}
-TEST(shadow_on_the_sensor_at_dusk_is_no_drop) {
-  Board b = ready(20, boot);
-  b.room = 0.07f;            // still counted dark, inside the dead band
+TEST(shadow_on_the_sensor_in_the_dark_is_no_drop) {
+  Board b = by_day(17, boot, 0.030f);
+  b.room = 0.044f;           // still counted dark, between the limits
   b.run(60);
-  b.room = 0.03f;            // somebody comes close
+  b.room = 0.030f;           // somebody comes close
   b.run(1);
   b.pir(true);
   CHECK(b.out() == FULL);
@@ -227,7 +224,7 @@ TEST(very_bright_ceiling_off) {
 }
 TEST(bright_own_lamp_going_off_is_no_drop) {
   Board b = lit(23, boot);
-  b.lamp_low = 0.3f;
+  b.lamp_low = 0.6f;
   b.pir(false);
   b.run(485);
   CHECK(b.out() == OFF && !b.drop_block);
@@ -252,9 +249,9 @@ TEST(wave_right_after_lamp_went_off) {
   CHECK(b.out() == LOW);
 }
 TEST(ceiling_on_seen_before_the_average) {
-  // The ceiling light is switched on half a second before the PIR sees anybody.
+  // The ceiling light is switched on a second before the PIR sees anybody.
   Board b = ready(20, boot);
-  b.room = 0.3f;
+  b.room = 0.033f;
   b.run(1);
   b.pir(true);
   b.run(30);
@@ -266,11 +263,22 @@ TEST(bright_never_lights) {
   b.run(600);
   CHECK(b.ons == 0 && b.light_reason.state == "auto: bright");
 }
-TEST(bright_setting) {
-  Board b = ready(12, boot, 0.2f);
-  b.cfg_when_bright.state = true;
+TEST(bright_setting_uses_the_day_limits_at_night) {
+  Board b = ready(20, boot, 0.033f);
   b.pir(true);
-  CHECK(b.out() == FULL && b.light_reason.state == "auto: room not dark, low + high");
+  b.run(30);
+  CHECK(b.ons == 0);
+  b.cfg_when_bright.state = true;
+  b.run(0.5);
+  CHECK(b.out() == FULL && b.light_reason.state == "auto: dark, low + high");
+  b.cfg_when_bright.state = false;     // a lit lamp stays
+  b.run(600);
+  CHECK(b.out() == FULL && b.ons == 1);
+  Board c = ready(20, boot, 0.06f);    // really bright: not even with the switch
+  c.cfg_when_bright.state = true;
+  c.pir(true);
+  c.run(600);
+  CHECK(c.ons == 0);
 }
 TEST(daylight_does_not_switch_a_lit_lamp_off) {
   Board b = lit(12, boot);
@@ -378,7 +386,7 @@ TEST(long_touch_just_after_automatic_on_works) {
   CHECK(b.out() == LOW);
 }
 TEST(touch_in_drop_block) {
-  Board b = ready(20, boot, 0.3f);
+  Board b = ready(20, boot, 0.033f);
   b.pir(true);
   b.run(30);
   b.room = 0.02f;
@@ -401,25 +409,228 @@ TEST(bouncing_touch_counts_once) {
 
 // ---- Light threshold ----
 
+TEST(day_and_night_limits) {
+  struct { float v; int day, night; } rows[] = {{0.020f, 1, 1}, {0.0245f, 1, 1}, {0.0295f, 1, 0}, {0.033f, 1, 0},
+                                                {0.0395f, 1, 0}, {0.0485f, 0, 0}, {0.3f, 0, 0}};
+  for (auto &r : rows) {
+    Board d = by_day(12, boot, r.v), n = ready(20, boot, r.v);
+    d.pir(true); n.pir(true);
+    d.run(120); n.run(120);
+    CHECK(d.ons == r.day && n.ons == r.night);
+  }
+}
+TEST(sunset_judges_anew) {
+  // Ceiling light on, nobody there while the sun goes down: dark before, bright after.
+  Board b = by_day(16, boot, 0.033f);
+  CHECK(b.amb_dark == 1);
+  b.sun(-0.1);
+  b.run(0.3);
+  CHECK(b.amb_dark == 0);
+  b.pir(true);
+  b.run(600);
+  CHECK(b.ons == 0 && !b.drop_block);
+  Board c = by_day(16, boot, 0.027f);  // between the night limits: bright
+  c.sun(-0.1);
+  c.run(1);
+  CHECK(c.amb_dark == 0);
+  Board d = by_day(16, boot, 0.020f);  // dark either way, without a gap
+  d.sun(-0.1);
+  d.pir(true);
+  CHECK(d.out() == FULL);
+}
+TEST(sunrise_judges_anew) {
+  Board b = ready(8.4, boot, 0.033f);
+  CHECK(b.amb_dark == 0);
+  b.sun(0.1);
+  b.run(0.3);
+  CHECK(b.amb_dark == 1);
+  Board c = ready(8.4, boot, 0.044f);  // between the day limits: bright
+  c.sun(0.1);
+  c.run(30);
+  CHECK(c.amb_dark == 0);
+}
+TEST(change_of_limits_leaves_the_lamp_alone) {
+  Board b = by_day(16, boot, 0.036f);
+  b.pir(true);
+  b.run(10);
+  CHECK(b.out() == FULL);
+  b.sun(-1);
+  b.run(1200);
+  CHECK(b.out() == FULL && b.ons == 1 && b.out_high.writes == 1);
+  b.pir(false);
+  b.run(490);
+  CHECK(b.out() == OFF && b.amb_dark == 0);
+  b.pir(true);                         // now the ceiling light keeps it off
+  b.run(60);
+  CHECK(b.out() == OFF);
+  Board c = by_day(16, boot, 0.036f);  // changed while lit, between the new limits afterwards
+  c.pir(true);
+  c.sun(-1);
+  c.room = 0.027f;
+  c.run(5);
+  c.pir(false);
+  c.run(490);
+  CHECK(c.out() == OFF && c.amb_dark == 0);
+}
+TEST(sun_needs_a_valid_clock) {
+  Board b(12, boot);
+  b.ntp = false;
+  b.stamp();
+  b.sun(20);
+  CHECK(!b.sun_up);
+  b.ntp = true;
+  b.stamp();
+  b.sun(NAN);
+  CHECK(!b.sun_up);
+  b.sun(0.1);
+  CHECK(b.sun_up);
+}
+TEST(nothing_is_judged_while_lit_or_just_off) {
+  for (float with_lamp : {0.0f, 0.6f}) {
+    Board b = lit(23, boot);
+    b.lamp_low = with_lamp;
+    b.pir(false);
+    while (b.out()) { CHECK(b.amb_dark == 1); b.step(); }
+    b.room = 0.033f;                   // the ceiling light came on meanwhile
+    while (b.amb_settling) { CHECK(b.amb_dark == 1 && b.out() == OFF); b.step(); }
+    b.run(2);
+    CHECK(b.amb_dark == 0);
+    b.pir(true);
+    b.run(60);
+    CHECK(b.ons == 1);
+  }
+}
+TEST(history_matters_only_between_the_limits) {
+  // From any light to any other one, slowly or at once: the judgement follows the new light.
+  const float v[] = {0.015f, 0.020f, 0.0245f, 0.0295f, 0.033f, 0.0395f, 0.0485f, 0.06f, 0.2f, 0.75f};
+  for (bool day : {false, true}) for (float from : v) for (float to : v) for (int fade : {0, 3, 60}) {
+    Board b = day ? by_day(12, boot, from) : ready(23, boot, from);
+    b.run(15);
+    for (int i = 0; i < fade; i++) { b.room = from + (to - from) * i / fade; b.run(1); }
+    b.room = to;
+    b.run(60);
+    CHECK(b.amb_dark == (to <= (day ? 0.040f : 0.025f)));
+    b.pir(true);
+    CHECK((b.out() != OFF) == (b.amb_dark == 1));
+  }
+}
+TEST(limits_too_close_or_reversed) {
+  Board b = ready(23, boot, 0.0275f);
+  b.cfg_night_bright.state = 0.010f;   // below the dark limit: acts as dark limit + 0.002
+  b.run(1);
+  CHECK(b.amb_dark == 0);
+  b.room = 0.0245f;
+  b.run(60);
+  CHECK(b.amb_dark == 1);
+}
+
+// ---- Noise. Measured: about 0.0022 V for one sample, partly slower than a second ----
+
+static void noisy(Board &b, uint32_t seed, float sd) { b.rng.seed(seed); b.noise = sd; b.slow_noise = sd * 0.6f; }
+
+TEST(noise_with_the_ceiling_light_on) {
+  for (float sd : {0.0022f, 0.003f}) {
+    Board b = ready(18, boot, 0.033f);
+    noisy(b, boot, sd);
+    b.pir(true);
+    int blocks = 0;
+    for (int i = 0; i < 3600; i++) { b.run(1); if (b.drop_block) blocks++; }
+    CHECK(b.ons == 0);
+    if (sd < 0.0025f) CHECK(blocks <= 21);   // at most one false alarm in an hour
+  }
+}
+TEST(noisy_ceiling_on_is_noticed) {
+  int wrong = 0;
+  for (uint32_t i = 0; i < 100; i++) {
+    Board b = ready(20, boot, 0.0205f);
+    noisy(b, boot + i, 0.0022f);
+    b.run(30);
+    b.room = 0.033f;
+    b.run(1.5);
+    b.pir(true);
+    b.run(30);
+    if (b.ons) wrong++;
+  }
+  CHECK(wrong <= 5);
+}
+TEST(noise_in_the_dark) {
+  int late = 0;
+  for (uint32_t i = 0; i < 40; i++) {
+    Board b(23, boot);
+    b.room = 0.0205f;
+    noisy(b, boot + i, 0.003f);
+    b.run(60 + i);
+    CHECK(!b.drop_block);
+    b.pir(true);
+    if (b.out() == OFF) late++;
+    b.run(3);
+    CHECK(b.out() == LOW);
+  }
+  CHECK(late <= 2);
+}
+TEST(noisy_ceiling_off_is_noticed) {
+  int early = 0;
+  for (uint32_t i = 0; i < 100; i++) {
+    Board b = ready(20, boot, 0.032f);
+    noisy(b, boot + i, 0.0022f);
+    b.pir(true);
+    b.run(30);
+    b.room = 0.0205f;
+    b.run(15);
+    if (b.ons) early++;
+    b.run(20);
+    CHECK(b.out() == FULL);            // noticed or missed: soon on for somebody who stays
+  }
+  CHECK(early <= 3);
+}
+TEST(missed_drop_is_harmless) {
+  Board b = ready(20, boot, 0.030f);
+  b.pir(true);
+  b.run(30);
+  b.room = 0.0235f;                    // only 0.0065 V
+  b.run(3);
+  CHECK(!b.drop_block && b.out() == OFF);
+  b.run(20);
+  CHECK(b.out() == FULL);
+}
+TEST(flickering_light_does_not_make_the_wait_longer) {
+  Board b = by_day(15, boot, 0.055f);
+  b.pir(true);
+  for (int i = 0; i < 2; i++) { b.room = 0.030f; b.run(6); b.room = 0.055f; b.run(3); }
+  b.room = 0.030f;
+  b.run(4);                            // 22 s after the first fall, 4 s after the last one
+  CHECK(b.ons == 1);
+}
+TEST(ceiling_on_during_the_wait) {
+  Board b = ready(20, boot, 0.033f);
+  b.pir(true);
+  b.run(30);
+  b.room = 0.020f;
+  b.run(8);
+  b.room = 0.033f;                     // on again
+  b.run(60);
+  CHECK(b.ons == 0 && b.light_reason.state == "auto: bright");
+}
+
 TEST(reboot_inside_the_dead_band) {
-  Board b(23, boot);         // boots with 0.07 V: between 0.06 and 0.08
-  b.room = 0.07f;
+  Board b(23, boot);         // boots with 0.027 V: between 0.025 and 0.029
+  b.room = 0.027f;
   b.pir(true);
   CHECK(b.out() == OFF);
   b.run(2);
   CHECK(b.out() == LOW);
 }
 TEST(dead_band_keeps_the_last_judgement) {
-  Board b = ready(12, boot, 0.3f);
-  for (int i = 0; i < 100; i++) { b.room = 0.3f - 0.23f * i / 100; b.run(1); }
-  b.room = 0.07f;
+  Board b = ready(22, boot, 0.040f);
+  for (int i = 0; i < 100; i++) { b.room = 0.040f - 0.013f * i / 100; b.run(1); }
+  b.room = 0.027f;
   b.pir(true);
   b.run(600);
   CHECK(b.ons == 0 && b.amb_dark == 0);
   // A changed setting judges afresh (the YAML sets amb_dark to -1).
   b.amb_dark = -1;
   b.run(1);
-  CHECK(b.out() == FULL);
+  CHECK(b.out() == LOW);
 }
 TEST(reboot_while_lit) {
   Board a = lit(12, boot);
@@ -431,14 +642,15 @@ TEST(reboot_while_lit) {
 }
 TEST(threshold_is_a_setting) {
   Board b = ready(12, boot, 0.2f);
-  b.cfg_dark.state = 0.25f;
+  b.cfg_night_dark.state = 0.25f; b.cfg_night_bright.state = 0.3f; b.amb_dark = -1;
   b.run(1);
   b.pir(true);
   CHECK(b.out() == FULL);
 }
 TEST(broken_settings_fall_back) {
   Board b(12, boot);
-  b.cfg_dark.state = b.cfg_hyst.state = b.cfg_hold.state = NAN;
+  b.cfg_day_dark.state = b.cfg_day_bright.state = b.cfg_night_dark.state = b.cfg_night_bright.state = NAN;
+  b.cfg_hold.state = NAN;
   b.cfg_full_from.state = b.cfg_full_until.state = NAN;
   b.run(5);
   b.pulse();

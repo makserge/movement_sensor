@@ -32,7 +32,7 @@ def convert(text):
     for name, value in found:
         out.append(f"  Number {name}{{{float(fill(value))}f}};")
     out.append("  Switch cfg_when_bright, out_low, out_high; Binary pir_pin;")
-    out.append("  Clock sntp_time, ha_time; Text light_mode_text, light_reason;")
+    out.append("  Clock sntp_time, ha_time; Sun sun_pos; Text light_mode_text, light_reason;")
 
     parts = re.findall(r"^( +)// \[test (\w+)\]\n(.*?)^\1// \[end\]", text, re.M | re.S)
     if len(parts) != text.count("// [test "):

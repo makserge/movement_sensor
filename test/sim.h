@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <optional>
+#include <random>
 #include <string>
 
 static uint32_t fake_ms = 0;
@@ -32,6 +33,8 @@ struct ESPTime {
 };
 struct Clock { ESPTime t; ESPTime now() const { return t; } };
 
+struct Sun { double degrees = -20; double elevation() const { return degrees; } };
+
 #include "logic.h"
 
 // Runs in 50 ms steps. The light sensor and evaluate_lights run every 250 ms; PIR and touch
@@ -42,7 +45,11 @@ struct Board : Logic {
   double day_s;                // local time of day at t = 0, seconds
   bool ntp = true, ha = true;
   float room = 0.02f;          // light without our lamp, volts
-  float lamp_low = 0.05f, lamp_full = 0.3f;   // what our lamp adds
+  float lamp_low = 0.09f, lamp_full = 0.09f;  // what our lamp adds (measured)
+  float noise = 0;             // standard deviation of one sample
+  float slow_noise = 0;        // ... of a part that changes over seconds
+  float slow = 0;
+  std::mt19937 rng{1};
   bool finger = false;
   uint64_t finger_since = 0;
   bool touch = false;          // filtered touch input
@@ -59,6 +66,7 @@ struct Board : Logic {
     sntp_time.t = ntp ? v : ESPTime();
     ha_time.t = ha ? v : ESPTime();
   }
+  void sun(double degrees) { sun_pos.degrees = degrees; sun_check(); }
   void eval() {
     const int was = out();
     evaluate();
@@ -72,8 +80,11 @@ struct Board : Logic {
       if (touch) touch_press(); else touch_release();
       eval();
     }
+    if (t % 10000 == 0) sun_check();
     if (t % 250 == 0) {
-      ambient(room + (out() & 2 ? lamp_full : out() ? lamp_low : 0.0f));
+      std::normal_distribution<float> n(0, 1);
+      slow = 0.92f * slow + 0.39f * slow_noise * n(rng);
+      ambient(room + noise * n(rng) + slow + (out() & 2 ? lamp_full : out() ? lamp_low : 0.0f));
       eval();
     }
   }

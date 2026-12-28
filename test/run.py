@@ -22,6 +22,9 @@ def check_wiring(text):
     for name in ("ha_low_on", "ha_low_off", "ha_high_on", "ha_high_off", "touch_press", "touch_release"):
         assert re.search(rf"// \[test {name}\]\n(?:.*\n)*?\s*// \[end\]\n{call}", text), name
     assert re.search(rf"- interval: 250ms\n    then:\n{call}", text)
+    assert re.search(r"- interval: 10s\n    then:\n      - lambda: \|-\n\s*// \[test sun_check\]\n", text)
+    assert re.search(r"^sun:\n  id: sun_pos\n  latitude: \$\{latitude\}\n  longitude: \$\{longitude\}\n"
+                     r"  time_id: sntp_time\n", text, re.M)
     assert re.search(r"id: ambient_raw\n    internal: true\n    update_interval: 250ms\n", text)
     pir = re.search(r"id: pir_pin\n(?:.*\n)*?\n", text)[0]
     assert "filters" not in pir
@@ -29,7 +32,7 @@ def check_wiring(text):
         assert re.search(rf"{event}:\n      then:\n{call}", pir), event
     touch = re.search(r"id: touch_override\n(?:.*\n)*?\n", text)[0]
     assert "- delayed_on: 250ms\n      - delayed_off: 150ms\n" in touch
-    for number in ("cfg_dark", "cfg_hyst"):
+    for number in ("cfg_day_dark", "cfg_day_bright", "cfg_night_dark", "cfg_night_bright"):
         assert re.search(rf"id: {number}\n(?:    .*\n)*?    on_value:\n(?:.*\n){{2}}"
                          r"            id: amb_dark\n            value: '-1'\n", text), number
     # Every id() used in a lambda exists, and nothing outside evaluate_lights writes the outputs.

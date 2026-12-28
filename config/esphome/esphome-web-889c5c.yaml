@@ -1,16 +1,25 @@
 substitutions:
   # Defaults of the settings that Home Assistant can change. Once changed there, the
   # value stored in flash wins and editing the number here has no effect.
-  dark_v: "0.060"             # PROVISIONAL, tune it with "Ambient Light Level" (see README)
-  dark_hyst_v: "0.020"        # bright again at dark_v + this
+  # Room light in volts, see "Ambient Light Level". Dark at or below the first value, bright
+  # at or above the second; in between the last judgement stays.
+  day_dark_v: "0.040"         # sun above the horizon: also dusk and dull days
+  day_bright_v: "0.048"
+  night_dark_v: "0.025"       # otherwise: the ceiling light (0.031-0.036 V) counts as bright,
+  night_bright_v: "0.029"     # everything off (0.018-0.022 V) as dark
   full_from_h: "9"            # full power from this local time (9.5 = 09:30)...
   full_until_h: "21"          # ...until this one; low power otherwise
   hold_min: "8"               # lamp stays on this long after the last motion
 
-  # Fixed timings.
+  # Where the sun is calculated for. ROUGH DEFAULT, the middle of Germany: put in your own
+  # place. 100 km east or west move sunrise and sunset by about 6 minutes.
+  latitude: "51.0"
+  longitude: "10.0"
+
+  # Fixed values.
   warn_s: "45"                # full power drops to low this long before switching off
   drop_block_s: "20"          # no automatic switch-on this long after the ceiling light went off
-  drop_keep: "0.60"           # a fall to this share of the light (or less) within 1 s is such a drop
+  step_v: "0.008"             # a sudden change of the light is at least this big
   manual_on_idle_s: "1800"    # manual on ends after this long without motion
   manual_off_idle_s: "900"    # manual off ends after this long without motion
   manual_max_s: "14400"       # either manual mode ends after this long at the latest
@@ -48,11 +57,11 @@ globals:
     type: int
     restore_value: no
     initial_value: '0'
-  # Why the lamp was lit automatically: bit 1 = clock not set, bit 2 = room was not dark.
-  - id: lit_note
-    type: int
+  # The lamp was lit automatically without a valid clock.
+  - id: lit_no_clock
+    type: bool
     restore_value: no
-    initial_value: '0'
+    initial_value: 'false'
   - id: warning
     type: bool
     restore_value: no
@@ -114,8 +123,18 @@ globals:
     type: uint32_t
     restore_value: no
     initial_value: '0'
-  # Room light. -1 = never judged since boot, 0 = bright, 1 = dark
+  # Room light. 0 = bright, 1 = dark. Not judged yet: -1 = since boot or a changed setting
+  # (between the two limits it then counts as dark), -2 = since the pair of limits changed
+  # or the light suddenly rose (then as bright).
   - id: amb_dark
+    type: int
+    restore_value: no
+    initial_value: '-1'
+  - id: sun_up
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  - id: amb_pair              # limits in use: -1 = none yet, 0 = night, 1 = day
     type: int
     restore_value: no
     initial_value: '-1'
@@ -135,7 +154,7 @@ globals:
     type: int
     restore_value: no
     initial_value: '0'
-  - id: amb_r1                # the two samples before this one
+  - id: amb_r1                # the three samples before this one
     type: float
     restore_value: no
     initial_value: '0.0f'
@@ -143,30 +162,14 @@ globals:
     type: float
     restore_value: no
     initial_value: '0.0f'
-  - id: amb_rn
+  - id: amb_r3
+    type: float
+    restore_value: no
+    initial_value: '0.0f'
+  - id: amb_rn                # how many of them there are since the lamp changed
     type: int
     restore_value: no
     initial_value: '0'
-  - id: amb_med               # median of 3 samples, and the four medians before it (1 s)
-    type: float
-    restore_value: no
-    initial_value: '0.0f'
-  - id: amb_m1
-    type: float
-    restore_value: no
-    initial_value: '0.0f'
-  - id: amb_m2
-    type: float
-    restore_value: no
-    initial_value: '0.0f'
-  - id: amb_m3
-    type: float
-    restore_value: no
-    initial_value: '0.0f'
-  - id: amb_m4
-    type: float
-    restore_value: no
-    initial_value: '0.0f'
   - id: drop_block
     type: bool
     restore_value: no
@@ -204,10 +207,24 @@ time:
     id: ha_time
     timezone: "Europe/Berlin"
 
+# Only tells day from night, to choose the pair of light limits.
+sun:
+  id: sun_pos
+  latitude: ${latitude}
+  longitude: ${longitude}
+  time_id: sntp_time
+
 interval:
   - interval: 250ms
     then:
       - script.execute: evaluate_lights
+  - interval: 10s
+    then:
+      - lambda: |-
+          // [test sun_check]
+          // Without a valid clock it is night.
+          id(sun_up) = id(sntp_time).now().is_valid() && id(sun_pos).elevation() > 0.0;
+          // [end]
 
 # The code between the "[test name]" and "[end]" marks is compiled and run on a PC by
 # test/run.py. Keep the marks.
@@ -223,8 +240,6 @@ script:
             return v >= lo && v <= hi ? v : def;   // also catches NAN
           };
           const uint32_t hold_ms = (uint32_t) (num(id(cfg_hold).state, 2.0f, 60.0f, ${hold_min}) * 60000.0f);
-          const float bright_v = num(id(cfg_dark).state, 0.0f, 1.0f, ${dark_v}f) +
-                                 num(id(cfg_hyst).state, 0.0f, 1.0f, ${dark_hyst_v}f);
 
           // Motion is the PIR pin being high, not an edge: steady motion gives no new edge.
           const bool motion = id(pir_pin).state;
@@ -268,7 +283,7 @@ script:
               } else {
                 id(lamp_level) = shown == 3 ? 1 : 3;
               }
-              id(lit_note) = 0;
+              id(lit_no_clock) = false;
             } else if (id(lamp_level) == 0) {
               id(lamp_level) = level_now;
               id(light_mode) = 1;
@@ -297,7 +312,7 @@ script:
             if (gone || now - id(mode_since) >= ${manual_max_s} * 1000UL) {
               ESP_LOGI("lights", "manual on ended -> auto");
               id(light_mode) = 0;
-              id(lit_note) = 0;
+              id(lit_no_clock) = false;
             }
           } else if (id(light_mode) == 2) {
             if (idle >= ${manual_off_idle_s} * 1000UL || now - id(mode_since) >= ${manual_max_s} * 1000UL) {
@@ -307,9 +322,8 @@ script:
           }
 
           // Automatic.
-          const bool light_known = !id(amb_settling) && id(amb_n) >= 4;
-          const bool dark = light_known && id(amb_dark) == 1 && id(amb_med) < bright_v;
-          const bool any_light = id(cfg_when_bright).state;
+          const bool light_known = !id(amb_settling) && id(amb_n) >= 4 && id(amb_dark) >= 0;
+          const bool dark = light_known && id(amb_dark) == 1;
           if (id(light_mode) != 0) {
             id(warning) = false;
             id(motion_pending) = false;
@@ -328,12 +342,12 @@ script:
             }
           } else if (id(drop_block)) {
             id(motion_pending) = false;
-          } else if (!light_known && !any_light) {
+          } else if (!light_known) {
             if (motion) id(motion_pending) = true;
           } else {
-            if ((motion || id(motion_pending)) && (dark || any_light)) {
+            if ((motion || id(motion_pending)) && dark) {
               id(lamp_level) = level_now;
-              id(lit_note) = (clock_ok ? 0 : 1) | (dark ? 0 : 2);
+              id(lit_no_clock) = !clock_ok;
               id(last_active) = now;
               id(auto_fresh) = true;
               id(fresh_since) = now;
@@ -351,8 +365,7 @@ script:
             why = "auto: no motion, switching off soon";
           } else if (id(lamp_level) != 0) {
             const bool full = id(lamp_level) & 2;
-            if (id(lit_note) & 1) why = "auto: on, low only, clock not set";
-            else if (id(lit_note) & 2) why = full ? "auto: room not dark, low + high" : "auto: room not dark, low only";
+            if (id(lit_no_clock)) why = "auto: on, low only, clock not set";
             else why = full ? "auto: dark, low + high" : "auto: dark, low only";
           } else if (!id(pir_held)) {
             why = "auto: no motion";
@@ -401,39 +414,54 @@ sensor:
             // [test ambient]
             if (std::isnan(x)) return;
             const uint32_t now = millis();
+            const bool lamp_off = !id(out_low).state && !id(out_high).state;
+
+            // The pair of limits. When it changes, the present light is judged anew.
+            const int pair = id(sun_up) || id(cfg_when_bright).state ? 1 : 0;
+            if (id(amb_pair) != pair) {
+              if (id(amb_pair) >= 0) id(amb_dark) = -2;
+              id(amb_pair) = pair;
+            }
+            auto volts = [](float v, float def) -> float { return v > 0.0f && v <= 1.0f ? v : def; };
+            const float dark_v = pair ? volts(id(cfg_day_dark).state, ${day_dark_v}f)
+                                      : volts(id(cfg_night_dark).state, ${night_dark_v}f);
+            const float bright_v = std::max(dark_v + 0.002f,
+                                            pair ? volts(id(cfg_day_bright).state, ${day_bright_v}f)
+                                                 : volts(id(cfg_night_bright).state, ${night_bright_v}f));
             if (id(amb_settling)) {
               if (now - id(outputs_changed) < ${settle_ms}UL) return;
               id(amb_settling) = false;
             }
-            const bool lamp_off = !id(out_low).state && !id(out_high).state;
-            const float cfg_d = id(cfg_dark).state, cfg_h = id(cfg_hyst).state;
-            const float dark_v = cfg_d >= 0.0f && cfg_d <= 1.0f ? cfg_d : ${dark_v}f;
-            const float bright_v = dark_v + (cfg_h >= 0.0f && cfg_h <= 1.0f ? cfg_h : ${dark_hyst_v}f);
 
-            // Fast: median of 3 samples, compared with the brightest one of the last second.
-            const float r1 = id(amb_r1), r2 = id(amb_r2);
+            // Fast: the last 4 samples (1 s) without the highest and the lowest. A single sample
+            // is noisy (standard deviation about 0.002 V).
+            const float r1 = id(amb_r1), r2 = id(amb_r2), r3 = id(amb_r3);
+            id(amb_r3) = r2;
             id(amb_r2) = r1;
             id(amb_r1) = x;
-            const bool first = id(amb_rn) == 2;   // first median since the lamp changed
-            if (id(amb_rn) < 3) id(amb_rn)++;
-            if (id(amb_rn) >= 3) {
-              const float med = std::max(std::min(x, r1), std::min(std::max(x, r1), r2));
-              if (first) id(amb_m1) = id(amb_m2) = id(amb_m3) = id(amb_m4) = med;
-              const float peak = std::max(std::max(id(amb_m1), id(amb_m2)), std::max(id(amb_m3), id(amb_m4)));
-              if (lamp_off && med <= peak * ${drop_keep}f && peak >= dark_v &&
-                  (id(amb_dark) != 1 || peak >= bright_v)) {
-                ESP_LOGI("lights", "light fell from %.3f V to %.3f V", peak, med);
-                id(drop_block) = true;
-                id(drop_since) = now;
-                id(amb_n) = 0;       // the average starts again at the new light
-                id(amb_m1) = id(amb_m2) = id(amb_m3) = id(amb_m4) = med;
-              } else {
-                id(amb_m4) = id(amb_m3);
-                id(amb_m3) = id(amb_m2);
-                id(amb_m2) = id(amb_m1);
-                id(amb_m1) = med;
+            if (id(amb_rn) < 3) {
+              id(amb_rn)++;
+            } else {
+              const float hi = std::max(std::max(x, r1), std::max(r2, r3));
+              const float lo = std::min(std::min(x, r1), std::min(r2, r3));
+              const float fast = (x + r1 + r2 + r3 - hi - lo) / 2.0f;
+              // A sudden change that contradicts the judgement: start the average again, so that
+              // the old light does not linger in it. Compared with the average before it (2 s or more).
+              if (lamp_off && id(amb_n) >= 8) {
+                const float step = fast - id(amb_avg);
+                if (id(amb_dark) == 1 && fast >= bright_v && step >= ${step_v}f) {
+                  id(amb_n) = 0;
+                  id(amb_dark) = -2;
+                } else if (id(amb_dark) == 0 && fast <= dark_v && step <= -${step_v}f) {
+                  ESP_LOGI("lights", "light fell from %.3f V to %.3f V", id(amb_avg), fast);
+                  id(amb_n) = 0;
+                  // A running wait is not made longer by light that flickers.
+                  if (!id(drop_block)) {
+                    id(drop_block) = true;
+                    id(drop_since) = now;
+                  }
+                }
               }
-              id(amb_med) = med;
             }
 
             // Slow: average of about 10 s. Dark or bright is judged only while the lamp is off.
@@ -442,10 +470,10 @@ sensor:
             if (!lamp_off || id(amb_n) < 4) return;
             if (id(amb_avg) <= dark_v) id(amb_dark) = 1;
             else if (id(amb_avg) >= bright_v) id(amb_dark) = 0;
-            else if (id(amb_dark) < 0) id(amb_dark) = 1;   // between the two after boot: dark, so it cannot stick at bright
+            else if (id(amb_dark) < 0) id(amb_dark) = id(amb_dark) == -1 ? 1 : 0;
             // [end]
 
-  # Volts for tuning "Dark Threshold". Compare with it only while the lamp is off.
+  # Volts for tuning the light limits. Compare with them only while the lamp is off.
   - platform: template
     name: "Ambient Light Level"
     id: ambient_light
@@ -470,16 +498,16 @@ sensor:
 # Settings, changed in Home Assistant and stored in flash.
 number:
   - platform: template
-    name: "Dark Threshold"
-    id: cfg_dark
-    icon: mdi:theme-light-dark
+    name: "Day Dark Limit"
+    id: cfg_day_dark
+    icon: mdi:weather-sunset
     entity_category: config
     unit_of_measurement: V
     mode: box
     min_value: 0.01
-    max_value: 0.6
+    max_value: 0.7
     step: 0.001
-    initial_value: ${dark_v}
+    initial_value: ${day_dark_v}
     restore_value: true
     optimistic: true
     on_value:
@@ -489,16 +517,54 @@ number:
             value: '-1'
 
   - platform: template
-    name: "Dark Hysteresis"
-    id: cfg_hyst
-    icon: mdi:arrow-expand-vertical
+    name: "Day Bright Limit"
+    id: cfg_day_bright
+    icon: mdi:weather-sunny
     entity_category: config
     unit_of_measurement: V
     mode: box
-    min_value: 0.002
-    max_value: 0.2
+    min_value: 0.01
+    max_value: 0.7
     step: 0.001
-    initial_value: ${dark_hyst_v}
+    initial_value: ${day_bright_v}
+    restore_value: true
+    optimistic: true
+    on_value:
+      then:
+        - globals.set:
+            id: amb_dark
+            value: '-1'
+
+  - platform: template
+    name: "Night Dark Limit"
+    id: cfg_night_dark
+    icon: mdi:weather-night
+    entity_category: config
+    unit_of_measurement: V
+    mode: box
+    min_value: 0.01
+    max_value: 0.7
+    step: 0.001
+    initial_value: ${night_dark_v}
+    restore_value: true
+    optimistic: true
+    on_value:
+      then:
+        - globals.set:
+            id: amb_dark
+            value: '-1'
+
+  - platform: template
+    name: "Night Bright Limit"
+    id: cfg_night_bright
+    icon: mdi:ceiling-light
+    entity_category: config
+    unit_of_measurement: V
+    mode: box
+    min_value: 0.01
+    max_value: 0.7
+    step: 0.001
+    initial_value: ${night_bright_v}
     restore_value: true
     optimistic: true
     on_value:
@@ -550,6 +616,7 @@ number:
     optimistic: true
 
 switch:
+  # Uses the day limits at night too, so the lamp also comes on with the ceiling light.
   - platform: template
     name: "Light also when the room is bright"
     id: cfg_when_bright

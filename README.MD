@@ -99,12 +99,24 @@ Details:
   acts when the finger leaves, a long one while it is still there.
   Another touch within 1.5 s of the last one is ignored.
 - **Dark or bright** is judged only while the lamp is off, from a 10 s
-  average. A rise is noticed within a second, so the lamp does not come
-  on when you have just switched on the ceiling light. After the lamp
-  goes off, the sensor needs about 2.5 s; motion seen in that time is
-  remembered.
-- **The ceiling light went off** means: with the lamp off, the light fell
-  by 40 % or more within 1 s. A touch works at once even then.
+  average. There are two pairs of limits. By day (sun above the horizon)
+  the lamp also comes on at dusk and on dull days. At night the ceiling
+  light is enough to keep it off. When the pair changes, the present
+  light is judged again; a lamp that is on stays on.
+- **Around sunrise and sunset** the ceiling light alone still counts as
+  dark by the day limits, so the lamp may come on together with it.
+- **The sun** is calculated on the board from the clock and from
+  `latitude` / `longitude` at the top of the YAML. The default is a rough
+  point in the middle of Germany; put in your own place. Without a valid
+  clock the night limits apply.
+- **After the lamp goes off** the sensor needs about 2.5 s; motion seen in
+  that time is remembered.
+- **A sudden change** of 0.008 V or more, from one side of the limits to
+  the other, is noticed within about a second instead of 10 s. So the lamp
+  does not come on when you have just switched on the ceiling light, and
+  when you switch it off, the lamp waits 20 s. A touch works at once even
+  then. If such a fall is missed, the lamp just comes on a few seconds
+  later for somebody who is still there.
 - **Home Assistant**: "Low LED Light" and "High LED Light" go through the
   same logic and count as switching by hand. "Light Mode" and "Light
   Reason" show what the firmware is doing.
@@ -117,31 +129,36 @@ YAML no longer apply to them.
 
 | Setting | Default | Meaning |
 |---|---|---|
-| Dark Threshold | 0.060 V | at or below this it is dark. **Provisional, tune it** |
-| Dark Hysteresis | 0.020 V | it is bright again at the threshold plus this |
+| Day Dark Limit / Day Bright Limit | 0.040 / 0.048 V | sun above the horizon: dark at or below the first, bright at or above the second |
+| Night Dark Limit / Night Bright Limit | 0.025 / 0.029 V | the same for the rest of the time |
 | Full Power From / Until | 9 / 21 | local hours; 9.5 is 09:30. The same number twice means never full |
 | Light Hold Time | 8 min | time without motion before the lamp goes off |
-| Light also when the room is bright | off | on: motion switches the lamp on even with the ceiling light on or in daylight |
+| Light also when the room is bright | off | on: the day limits apply at night too, so the lamp also comes on with the ceiling light. In good daylight it still stays off |
 
 The other timings are `substitutions` at the top of the YAML.
 
-### Tuning the threshold
+### Tuning the light limits
 
 "Ambient Light Level" is the sensor voltage, published every 10 s. Look
-at it only while the lamp is off, because the lamp's own light is in it
-too. Note the value
+at it only while the lamp is off: the lamp itself adds about 0.09 V. The
+defaults come from one week of readings in one kitchen in December:
 
-1. at night with everything off,
-2. in the evening with the ceiling light on,
-3. on a dull day at the moment when you would want the lamp,
-4. on a bright day.
+| Light | Volts |
+|---|---|
+| Night, everything off | 0.018-0.022 |
+| Evening, ceiling light on | 0.031-0.036 |
+| Day, 10-15 h | mostly 0.045-0.065 |
 
-Set the threshold so that 1 and 3 are below it, and 2 and 4 are above
-threshold + hysteresis. Keep it well above the night value (about
-0.02 V): with the limits too close to it, the room may never count as
-dark. If 2 and 3 are nearly the same, no threshold can tell them apart
-and a digital light sensor is the better cure. After a restart, a value
-between the two limits counts as dark.
+Between two limits the last judgement stays, so no steady light should lie
+there:
+
+- **Night limits**: both between "everything off" and "ceiling light on".
+- **Day limits**: the dark one at the light in which you want the lamp on
+  a dull day, the bright one a little above it.
+
+The averaged reading wavers by a few thousandths of a volt; keep that much
+distance. After a restart or a changed limit a value between the two
+counts as dark, after a change between day and night as bright.
 
 ## Installing / building with Home Assistant
 
