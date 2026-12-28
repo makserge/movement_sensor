@@ -121,6 +121,20 @@ Details:
   same logic and count as switching by hand. "Light Mode" and "Light
   Reason" show what the firmware is doing.
 
+### Touch sensor
+
+| What you do | What happens |
+|---|---|
+| Short touch, lamp off | switches it on at the level for the hour: both channels from 09:00 to 21:00, only the low channel otherwise |
+| Short touch, lamp on | switches it off, both channels |
+| Hold for about a second (0.8 s), lamp on | swaps the level: low becomes full, full becomes low |
+| Hold for about a second, lamp off | switches it on at the other level than a short touch would |
+
+Holding is for the cases where the hour gives the wrong level, for
+example when you want full light in the evening. A touch also works when
+the room is bright. How long the lamp then stays on or off is in the
+table above under "by hand".
+
 ### Settings in Home Assistant
 
 They are stored on the board and survive a restart (a change is written
