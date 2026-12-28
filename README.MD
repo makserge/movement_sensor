@@ -15,9 +15,9 @@ in `schematics/movement_sensor/`.
 
 | Function         | Pin    | Component                                 | Notes |
 |------------------|--------|-------------------------------------------|-------|
-| Ambient light    | GPIO3  | Photodiode (D1) + 470 kΩ (R5)             | ADC, 12 dB attenuation. Voltage rises with light; about 0.02 V in the dark. Salvaged from a night-light, part number unknown; the schematic uses a BP104 symbol as a stand-in |
-| PIR sensor       | GPIO0  | AM312 mini PIR module (J7)                | Digital input, internal pull-down. Firmware holds presence 5 min after the last pulse |
-| Touch            | GPIO1  | TTP223 capacitive touch module (J8)       | Digital input, internal pull-down, debounced. Mounted directly behind the enclosure wall |
+| Ambient light    | GPIO3  | Photodiode (D1) + 470 kΩ (R5)             | ADC, 0 dB attenuation (reads up to about 0.75 V). Voltage rises with light; about 0.02 V in the dark. Salvaged from a night-light, part number unknown; the schematic uses a BP104 symbol as a stand-in |
+| PIR sensor       | GPIO0  | AM312 mini PIR module (J7)                | Digital input, no internal pull resistor set. "PIR Motion Raw" is the pin itself, "PIR Motion Sensor" stays on for the hold time (8 min) after it |
+| Touch            | GPIO1  | TTP223 capacitive touch module (J8)       | Digital input, no internal pull resistor set, debounced. Mounted directly behind the enclosure wall |
 | Low LED channel  | GPIO8  | AQH3223 opto-triac (U2) via 150 Ω (R1)    | Switches mains to a second 5 V AC-DC module (PS2), whose output powers LED1. GPIO8 is a strapping pin; the SuperMini's onboard LED on it is active-low, so it is lit while the low channel is off |
 | High LED channel | GPIO10 | AQH3223 opto-triac (U4) via 150 Ω (R2)    | Switches mains directly to LED2 |
 
@@ -33,9 +33,9 @@ both triacs in the neutral, leaving the loads live when "off".
   3V3 pin powers all three sensors.
 - **Photodiode (D1)** — cathode → 3V3, anode → GPIO3, 470 kΩ (R5)
   from GPIO3 to GND. The diode is reverse-biased, so its photocurrent
-  through R5 makes the GPIO3 voltage rise with light. At 12 dB
-  attenuation the C3's ADC reads up to about 2.5 V, so bright daylight
-  saturates the reading.
+  through R5 makes the GPIO3 voltage rise with light. At 0 dB
+  attenuation the C3's ADC reads up to about 0.75 V: fine steps in dim
+  light, while daylight saturates the reading.
 - **PIR (AM312, J7)** — pin 1 VCC → 3V3, pin 2 OUT → GPIO0, pin 3 → GND.
 - **TTP223 (J8)** — pin 1 VCC → 3V3, pin 2 I/O → GPIO1, pin 3 → GND.
   Module pin order varies between boards, so wire it by its labels.
@@ -74,28 +74,74 @@ Notes:
 
 ## Lighting logic
 
-`evaluate_lights` is the only place that switches the outputs. It runs
-every second and on every PIR, touch or Home Assistant input, and it
-turns lights off as well as on. Thresholds, hours and timeouts are
-`substitutions` at the top of the YAML.
+Everything runs on the board. Home Assistant is only needed to change
+the settings, and is the fallback clock if NTP cannot be reached.
 
-- **Auto** (default): with motion (held 5 min after the last PIR pulse)
-  and a dark room, the low LED turns on; the high LED is added 07:00–09:00
-  and 18:00–22:00. Night (22:00–07:00) is low only, and the high LED is
-  dropped at 22:00 even if the light is already on. An invalid clock
-  counts as night; Home Assistant time is the fallback for NTP.
-- **Dark/bright** is decided only from lamp-off readings (dark at or
-  below 0.05 V, bright again at 0.10 V), so the lamp never sees its own
-  light and the decision is ready the instant the PIR fires. While an
-  auto light is on, a sustained 0.30 V rise above the lamp-lit reading
-  (2 min) counts as daylight and turns it off.
-- **Touch** while on → *Manual Off* until the room has been empty
-  (no motion for 5 min), at most 60 min. Touch while off → *Manual On*
-  (low only at night); it ends 30 min after the room is empty, at most
-  after 4 h.
-- **Home Assistant**: "Low/High LED Light" go through the same logic and
-  set Manual On / Manual Off. "Light Mode" and "Light Reason" show what
-  the firmware is doing and the hour it thinks it is.
+| Situation | Lamp |
+|---|---|
+| Dark and motion, 09:00-21:00 | full power (both channels) |
+| Dark and motion, other hours or clock not set | low power (low channel) |
+| Already on | keeps its level, also when the hour or the daylight changes |
+| No motion for 8 min | off; at full power the last 45 s are low, as a warning |
+| Motion or a touch during the warning | full power again, another 8 min |
+| The ceiling light goes off | waits 20 s, then comes on only if there is motion |
+| Short touch | on (level for the hour) or off |
+| Long touch (0.8 s) | swaps low and full; if the lamp is off, switches it on at the other level |
+| Switched off by hand | stays off until nobody has moved for 15 min (4 h at most) |
+| Switched on by hand | stays on until nobody has moved for 30 min (after 4 h it goes on as an automatic lamp) |
+
+Details:
+
+- **Motion** means the PIR pin is high, not that it has just gone high:
+  steady motion may give one long signal.
+- **A short touch in the first 2 s** after the lamp came on by itself is
+  ignored. You were reaching for the switch in the dark. A short touch
+  acts when the finger leaves, a long one while it is still there.
+  Another touch within 1.5 s of the last one is ignored.
+- **Dark or bright** is judged only while the lamp is off, from a 10 s
+  average. A rise is noticed within a second, so the lamp does not come
+  on when you have just switched on the ceiling light. After the lamp
+  goes off, the sensor needs about 2.5 s; motion seen in that time is
+  remembered.
+- **The ceiling light went off** means: with the lamp off, the light fell
+  by 40 % or more within 1 s. A touch works at once even then.
+- **Home Assistant**: "Low LED Light" and "High LED Light" go through the
+  same logic and count as switching by hand. "Light Mode" and "Light
+  Reason" show what the firmware is doing.
+
+### Settings in Home Assistant
+
+They are stored on the board and survive a restart (a change is written
+within about a minute). Once changed, the defaults at the top of the
+YAML no longer apply to them.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| Dark Threshold | 0.060 V | at or below this it is dark. **Provisional, tune it** |
+| Dark Hysteresis | 0.020 V | it is bright again at the threshold plus this |
+| Full Power From / Until | 9 / 21 | local hours; 9.5 is 09:30. The same number twice means never full |
+| Light Hold Time | 8 min | time without motion before the lamp goes off |
+| Light also when the room is bright | off | on: motion switches the lamp on even with the ceiling light on or in daylight |
+
+The other timings are `substitutions` at the top of the YAML.
+
+### Tuning the threshold
+
+"Ambient Light Level" is the sensor voltage, published every 10 s. Look
+at it only while the lamp is off, because the lamp's own light is in it
+too. Note the value
+
+1. at night with everything off,
+2. in the evening with the ceiling light on,
+3. on a dull day at the moment when you would want the lamp,
+4. on a bright day.
+
+Set the threshold so that 1 and 3 are below it, and 2 and 4 are above
+threshold + hysteresis. Keep it well above the night value (about
+0.02 V): with the limits too close to it, the room may never count as
+dark. If 2 and 3 are nearly the same, no threshold can tell them apart
+and a digital light sensor is the better cure. After a restart, a value
+between the two limits counts as dark.
 
 ## Installing / building with Home Assistant
 
@@ -154,3 +200,11 @@ quick way to check a YAML change before flashing from Home Assistant.
    The first compile downloads the ESP-IDF toolchain (about 1.5 GB).
    To flash over the network instead, use `esphome run` in place of
    `esphome compile`.
+
+## Testing the logic without the board
+
+`python3 test/run.py` takes the marked code out of the YAML, compiles it
+with small stand-ins for ESPHome and runs it against a simulated clock,
+PIR, light sensor and finger. It needs Python 3 and `clang++` (or set
+`CXX`). It does not check the YAML against ESPHome; for that, run
+`esphome config` or compile it as described above.

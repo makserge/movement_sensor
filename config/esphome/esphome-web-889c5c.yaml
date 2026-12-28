@@ -1,21 +1,24 @@
 substitutions:
-  # Ambient light, volts at GPIO3 (BP104 photodiode, 470 kOhm to GND).
-  dark_enter_v: "0.025"       # lamp off: at/below this the room counts as dark
-  dark_exit_v: "0.035"        # lamp off: at/above this it counts as bright again
-  daylight_rise_v: "0.30"     # lamp on: rise above the lamp-lit reading that means daylight
-  daylight_confirm_s: "120"   # ...sustained this long before an auto light goes off
-  settle_s: "12"              # ignore ambient this long after an output change (5 x 2 s average)
-  # Local hours, start inclusive, end exclusive.
-  night_start: "22"           # night: LOW only
-  night_end: "7"
-  morning_start: "7"          # LOW + HIGH windows
-  morning_end: "9"
-  evening_start: "18"
-  evening_end: "22"
-  # Manual modes (touch or Home Assistant).
-  manual_on_idle_s: "1800"    # manual on ends after this long without presence
-  manual_on_max_s: "14400"    # ...or after this long at the latest
-  manual_off_max_s: "3600"    # manual off ends when the room is empty, or after this long
+  # Defaults of the settings that Home Assistant can change. Once changed there, the
+  # value stored in flash wins and editing the number here has no effect.
+  dark_v: "0.060"             # PROVISIONAL, tune it with "Ambient Light Level" (see README)
+  dark_hyst_v: "0.020"        # bright again at dark_v + this
+  full_from_h: "9"            # full power from this local time (9.5 = 09:30)...
+  full_until_h: "21"          # ...until this one; low power otherwise
+  hold_min: "8"               # lamp stays on this long after the last motion
+
+  # Fixed timings.
+  warn_s: "45"                # full power drops to low this long before switching off
+  drop_block_s: "20"          # no automatic switch-on this long after the ceiling light went off
+  drop_keep: "0.60"           # a fall to this share of the light (or less) within 1 s is such a drop
+  manual_on_idle_s: "1800"    # manual on ends after this long without motion
+  manual_off_idle_s: "900"    # manual off ends after this long without motion
+  manual_max_s: "14400"       # either manual mode ends after this long at the latest
+  settle_ms: "1500"           # ignore the light sensor this long after the lamp changed
+  # Touch. The input filters add 250 ms at the start and 150 ms at the end of a touch.
+  touch_long_ms: "700"        # filtered length of a 0.8 s touch
+  touch_early_ms: "2250"      # 2 s after an automatic change (+ filter) a short touch is ignored
+  touch_lock_ms: "1500"       # a new touch this soon after the last one is ignored
 
 esphome:
   name: esphome-web-889c5c
@@ -28,6 +31,8 @@ esp32:
   framework:
     type: esp-idf
 
+# Times are millis() values. Each has a flag that is cleared when the time is over, so
+# nothing old is ever compared and the wrap-around after 49.7 days does no harm.
 globals:
   # 0 = Auto, 1 = Manual On, 2 = Manual Off
   - id: light_mode
@@ -38,21 +43,83 @@ globals:
     type: uint32_t
     restore_value: no
     initial_value: '0'
-  # Manual On level: -1 = by time of day, otherwise bit mask (1 = low, 2 = high).
-  - id: manual_mask
+  # Lamp level, chosen at switch-on and then kept: 0 = off, bit 1 = low, bit 2 = high, 3 = full.
+  - id: lamp_level
     type: int
     restore_value: no
-    initial_value: '-1'
-  - id: last_presence
-    type: uint32_t
+    initial_value: '0'
+  # Why the lamp was lit automatically: bit 1 = clock not set, bit 2 = room was not dark.
+  - id: lit_note
+    type: int
     restore_value: no
     initial_value: '0'
-  # Dark/bright is decided only from lamp-off readings, so the lamp never sees itself.
-  - id: amb_valid
+  - id: warning
     type: bool
     restore_value: no
     initial_value: 'false'
+  # Last motion, touch or Home Assistant command.
+  - id: last_active
+    type: uint32_t
+    restore_value: no
+    initial_value: '0'
+  - id: pir_was
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  - id: pir_held
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  - id: last_motion
+    type: uint32_t
+    restore_value: no
+    initial_value: '0'
+  # Motion that came before the room light was known (just after boot or lamp off).
+  - id: motion_pending
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  # The lamp has just been switched on, or back to full, automatically.
+  - id: auto_fresh
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  - id: fresh_since
+    type: uint32_t
+    restore_value: no
+    initial_value: '0'
+  # Touch in progress. touch_early: auto_fresh was set when it began.
+  - id: touch_down
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  - id: touch_since
+    type: uint32_t
+    restore_value: no
+    initial_value: '0'
+  - id: touch_early
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  # Finished touch waiting for evaluate_lights: 0 = none, 1 = short, 2 = long
+  - id: touch_cmd
+    type: int
+    restore_value: no
+    initial_value: '0'
+  - id: touch_lock
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  - id: touch_done
+    type: uint32_t
+    restore_value: no
+    initial_value: '0'
+  # Room light. -1 = never judged since boot, 0 = bright, 1 = dark
   - id: amb_dark
+    type: int
+    restore_value: no
+    initial_value: '-1'
+  - id: amb_settling
     type: bool
     restore_value: no
     initial_value: 'false'
@@ -60,22 +127,59 @@ globals:
     type: uint32_t
     restore_value: no
     initial_value: '0'
-  # Lowest settled reading while the lamp is on; daylight shows as a rise above it.
-  - id: lit_ref
+  - id: amb_avg               # slow average, about 10 s
     type: float
     restore_value: no
-    initial_value: 'NAN'
-  - id: bright_run
+    initial_value: '0.0f'
+  - id: amb_n                 # samples in it since the last restart, 40 at most
+    type: int
+    restore_value: no
+    initial_value: '0'
+  - id: amb_r1                # the two samples before this one
+    type: float
+    restore_value: no
+    initial_value: '0.0f'
+  - id: amb_r2
+    type: float
+    restore_value: no
+    initial_value: '0.0f'
+  - id: amb_rn
+    type: int
+    restore_value: no
+    initial_value: '0'
+  - id: amb_med               # median of 3 samples, and the four medians before it (1 s)
+    type: float
+    restore_value: no
+    initial_value: '0.0f'
+  - id: amb_m1
+    type: float
+    restore_value: no
+    initial_value: '0.0f'
+  - id: amb_m2
+    type: float
+    restore_value: no
+    initial_value: '0.0f'
+  - id: amb_m3
+    type: float
+    restore_value: no
+    initial_value: '0.0f'
+  - id: amb_m4
+    type: float
+    restore_value: no
+    initial_value: '0.0f'
+  - id: drop_block
     type: bool
     restore_value: no
     initial_value: 'false'
-  - id: bright_since
+  - id: drop_since
     type: uint32_t
     restore_value: no
     initial_value: '0'
 
 logger:
   level: DEBUG
+  logs:
+    sensor: INFO              # the light sensor is read four times a second
 
 api:
   reboot_timeout: 0s          # keep working when Home Assistant is away
@@ -88,6 +192,7 @@ ota:
 wifi:
   ssid: !secret wifi_ssid
   password: !secret wifi_password
+  reboot_timeout: 0s          # ...and when the Wi-Fi is away
   ap:
     ssid: "MovementSensor"
 
@@ -100,145 +205,260 @@ time:
     timezone: "Europe/Berlin"
 
 interval:
-  - interval: 1s
+  - interval: 250ms
     then:
       - script.execute: evaluate_lights
 
+# The code between the "[test name]" and "[end]" marks is compiled and run on a PC by
+# test/run.py. Keep the marks.
 script:
-  # The only place that decides and writes the light outputs. Runs every second
-  # and on every input change, and can turn lights off as well as on.
+  # The only place that decides and writes the light outputs. Runs four times a second
+  # and on every input change.
   - id: evaluate_lights
     then:
       - lambda: |-
+          // [test evaluate]
           const uint32_t now = millis();
-          const bool presence = id(pir_presence).state;
-          if (presence) id(last_presence) = now;
+          auto num = [](float v, float lo, float hi, float def) -> float {
+            return v >= lo && v <= hi ? v : def;   // also catches NAN
+          };
+          const uint32_t hold_ms = (uint32_t) (num(id(cfg_hold).state, 2.0f, 60.0f, ${hold_min}) * 60000.0f);
+          const float bright_v = num(id(cfg_dark).state, 0.0f, 1.0f, ${dark_v}f) +
+                                 num(id(cfg_hyst).state, 0.0f, 1.0f, ${dark_hyst_v}f);
 
-          // Clock: NTP, else Home Assistant. An invalid clock counts as night (LOW only).
+          // Motion is the PIR pin being high, not an edge: steady motion gives no new edge.
+          const bool motion = id(pir_pin).state;
+          if (motion || id(pir_was)) {
+            id(last_motion) = id(last_active) = now;
+            id(pir_held) = true;
+          } else if (id(pir_held) && now - id(last_motion) >= hold_ms) {
+            id(pir_held) = false;
+          }
+          id(pir_was) = motion;
+
+          if (id(drop_block) && now - id(drop_since) >= ${drop_block_s} * 1000UL) id(drop_block) = false;
+          if (id(auto_fresh) && now - id(fresh_since) >= ${touch_early_ms}UL) id(auto_fresh) = false;
+          if (id(touch_lock) && now - id(touch_done) >= ${touch_lock_ms}UL) id(touch_lock) = false;
+
+          // Level for this time of day. Clock: NTP, else Home Assistant, else low.
           ESPTime t = id(sntp_time).now();
           if (!t.is_valid()) t = id(ha_time).now();
-          const int h = t.is_valid() ? (int) t.hour : -1;
-          auto in_win = [h](int from, int to) -> bool {
-            if (h < 0) return false;
-            return from <= to ? (h >= from && h < to) : (h >= from || h < to);
-          };
-          const bool night = h < 0 || in_win(${night_start}, ${night_end});
-          const bool high_window = !night &&
-              (in_win(${morning_start}, ${morning_end}) || in_win(${evening_start}, ${evening_end}));
-
-          // Manual mode expiry (wrap-safe unsigned differences).
-          const uint32_t in_mode = now - id(mode_since);
-          if (id(light_mode) == 1 &&
-              ((!presence && now - id(last_presence) >= ${manual_on_idle_s} * 1000UL) ||
-               in_mode >= ${manual_on_max_s} * 1000UL)) {
-            ESP_LOGI("lights", "manual on expired -> auto");
-            id(light_mode) = 0;
-            id(manual_mask) = -1;
-            id(mode_since) = now;
-          } else if (id(light_mode) == 2 &&
-                     ((!presence && in_mode >= 2000) || in_mode >= ${manual_off_max_s} * 1000UL)) {
-            ESP_LOGI("lights", "manual off released -> auto");
-            id(light_mode) = 0;
-            id(mode_since) = now;
+          const bool clock_ok = t.is_valid();
+          int level_now = 1;
+          if (clock_ok) {
+            const int m = t.hour * 60 + t.minute;
+            const int from = (int) (num(id(cfg_full_from).state, 0.0f, 24.0f, ${full_from_h}) * 60.0f + 0.5f);
+            const int until = (int) (num(id(cfg_full_until).state, 0.0f, 24.0f, ${full_until_h}) * 60.0f + 0.5f);
+            if (from <= until ? (m >= from && m < until) : (m >= from || m < until)) level_now = 3;
           }
 
-          // Desired outputs: bit 1 = low, bit 2 = high.
-          int want = 0;
+          // Touch. A long one acts while the finger is still there.
+          if (id(touch_down) && now - id(touch_since) >= ${touch_long_ms}UL) {
+            id(touch_down) = false;
+            id(touch_cmd) = 2;
+          }
+          if (id(touch_cmd) != 0) {
+            const int shown = (id(out_low).state ? 1 : 0) | (id(out_high).state ? 2 : 0);
+            if (id(touch_cmd) == 2) {
+              // Swap low and full. With the lamp off: on, at the level not usual for this hour.
+              if (id(lamp_level) == 0) {
+                id(lamp_level) = level_now == 3 ? 1 : 3;
+                id(light_mode) = 1;
+                id(mode_since) = now;
+              } else {
+                id(lamp_level) = shown == 3 ? 1 : 3;
+              }
+              id(lit_note) = 0;
+            } else if (id(lamp_level) == 0) {
+              id(lamp_level) = level_now;
+              id(light_mode) = 1;
+              id(mode_since) = now;
+            } else if (id(warning)) {
+              // "I am still here": last_active below brings full power back.
+            } else if (id(auto_fresh) || id(touch_early)) {
+              ESP_LOGI("lights", "touch ignored: the lamp has just come on by itself");
+            } else {
+              id(lamp_level) = 0;
+              id(light_mode) = 2;
+              id(mode_since) = now;
+            }
+            id(warning) = false;
+            id(last_active) = now;
+            id(touch_cmd) = 0;
+            id(touch_lock) = true;
+            id(touch_done) = now;
+          }
+
+          // End of the manual modes. After the longest time a lit lamp goes on as an automatic one.
+          const uint32_t idle = now - id(last_active);
+          if (id(light_mode) == 1) {
+            const bool gone = idle >= ${manual_on_idle_s} * 1000UL && idle >= hold_ms;
+            if (gone) id(lamp_level) = 0;
+            if (gone || now - id(mode_since) >= ${manual_max_s} * 1000UL) {
+              ESP_LOGI("lights", "manual on ended -> auto");
+              id(light_mode) = 0;
+              id(lit_note) = 0;
+            }
+          } else if (id(light_mode) == 2) {
+            if (idle >= ${manual_off_idle_s} * 1000UL || now - id(mode_since) >= ${manual_max_s} * 1000UL) {
+              ESP_LOGI("lights", "manual off ended -> auto");
+              id(light_mode) = 0;
+            }
+          }
+
+          // Automatic.
+          const bool light_known = !id(amb_settling) && id(amb_n) >= 4;
+          const bool dark = light_known && id(amb_dark) == 1 && id(amb_med) < bright_v;
+          const bool any_light = id(cfg_when_bright).state;
+          if (id(light_mode) != 0) {
+            id(warning) = false;
+            id(motion_pending) = false;
+          } else if (id(lamp_level) != 0) {
+            id(motion_pending) = false;
+            if (idle >= hold_ms) {
+              id(lamp_level) = 0;
+              id(warning) = false;
+            } else {
+              const bool warn = (id(lamp_level) & 2) && idle >= hold_ms - ${warn_s} * 1000UL;
+              if (id(warning) && !warn) {   // motion brought full power back
+                id(auto_fresh) = true;
+                id(fresh_since) = now;
+              }
+              id(warning) = warn;
+            }
+          } else if (id(drop_block)) {
+            id(motion_pending) = false;
+          } else if (!light_known && !any_light) {
+            if (motion) id(motion_pending) = true;
+          } else {
+            if ((motion || id(motion_pending)) && (dark || any_light)) {
+              id(lamp_level) = level_now;
+              id(lit_note) = (clock_ok ? 0 : 1) | (dark ? 0 : 2);
+              id(last_active) = now;
+              id(auto_fresh) = true;
+              id(fresh_since) = now;
+            }
+            id(motion_pending) = false;
+          }
+
+          // Reason. Nothing in it changes by itself, so the history stays readable.
           const char *why;
           if (id(light_mode) == 1) {
-            want = id(manual_mask) >= 0 ? id(manual_mask) : (night ? 1 : 3);
-            why = night && id(manual_mask) < 0 ? "manual on, night: low only" : "manual on";
+            why = "manual on";
           } else if (id(light_mode) == 2) {
-            why = "manual off until the room is empty";
-          } else if (!presence) {
+            why = "manual off until nobody moves for a while";
+          } else if (id(warning)) {
+            why = "auto: no motion, switching off soon";
+          } else if (id(lamp_level) != 0) {
+            const bool full = id(lamp_level) & 2;
+            if (id(lit_note) & 1) why = "auto: on, low only, clock not set";
+            else if (id(lit_note) & 2) why = full ? "auto: room not dark, low + high" : "auto: room not dark, low only";
+            else why = full ? "auto: dark, low + high" : "auto: dark, low only";
+          } else if (!id(pir_held)) {
             why = "auto: no motion";
-          } else if (!id(amb_valid)) {
+          } else if (id(drop_block)) {
+            why = "auto: light just went off, waiting";
+          } else if (!light_known) {
             why = "auto: waiting for a light reading";
-          } else if (!id(amb_dark)) {
-            why = "auto: bright";
           } else {
-            want = high_window ? 3 : 1;
-            why = night ? "auto: night, low only" : (high_window ? "auto: dark, low + high" : "auto: dark, low only");
+            why = dark ? "auto: dark, waiting for motion" : "auto: bright";
           }
 
           // Apply only the difference.
+          const int want = id(warning) ? 1 : id(lamp_level);
           const int cur = (id(out_low).state ? 1 : 0) | (id(out_high).state ? 2 : 0);
           if (want != cur) {
-            if (!(want & 2)) id(out_high).turn_off();
-            if (!(want & 1)) id(out_low).turn_off();
-            if (want & 1) id(out_low).turn_on();
-            if (want & 2) id(out_high).turn_on();
+            if (cur & ~want & 2) id(out_high).turn_off();
+            if (cur & ~want & 1) id(out_low).turn_off();
+            if (want & ~cur & 1) id(out_low).turn_on();
+            if (want & ~cur & 2) id(out_high).turn_on();
+            // The lamp changes what the light sensor sees: measure afresh.
             id(outputs_changed) = now;
-            id(lit_ref) = NAN;
-            id(bright_run) = false;
-            ESP_LOGI("lights", "%s -> low %s, high %s (hour %d)", why,
-                     want & 1 ? "on" : "off", want & 2 ? "on" : "off", h);
+            id(amb_settling) = true;
+            id(amb_n) = 0;
+            id(amb_rn) = 0;
+            ESP_LOGI("lights", "%s -> low %s, high %s", why, want & 1 ? "on" : "off", want & 2 ? "on" : "off");
           }
 
-          // Diagnostics, published only on change.
           static const char *const MODES[] = {"Auto", "Manual On", "Manual Off"};
           if (id(light_mode_text).state != MODES[id(light_mode)])
             id(light_mode_text).publish_state(MODES[id(light_mode)]);
-          std::string reason = why;
-          if (h < 0) reason += " [clock invalid]";
-          else reason += " [" + std::to_string(h) + "h]";
-          if (id(light_reason).state != reason) id(light_reason).publish_state(reason);
-
-  # Touch: lights on -> Manual Off until the room is empty; lights off -> Manual On.
-  - id: handle_touch
-    mode: single              # presses during the 1.5 s lockout are ignored
-    then:
-      - lambda: |-
-          const uint32_t now = millis();
-          if (id(out_low).state || id(out_high).state) {
-            id(light_mode) = 2;
-          } else {
-            id(light_mode) = 1;
-            id(manual_mask) = -1;
-            id(last_presence) = now;
-          }
-          id(mode_since) = now;
-      - script.execute: evaluate_lights
-      - delay: 1500ms
+          if (id(light_reason).state != why) id(light_reason).publish_state(why);
+          // [end]
 
 sensor:
+  # Raw light sensor, volts at GPIO3 (photodiode, 470 kOhm to GND).
   - platform: adc
     pin: GPIO3
-    name: "Ambient Light Level"
-    id: ambient_light
-    update_interval: 2s
+    id: ambient_raw
+    internal: true
+    update_interval: 250ms
     attenuation: 0db            # ~0-0.75 V on the C3: finer steps for the low-light range
     samples: 16                 # average 16 conversions per reading to cut noise
-    accuracy_decimals: 3
-    filters:
-      - sliding_window_moving_average:
-          window_size: 5
-          send_every: 1
     on_value:
       then:
         - lambda: |-
+            // [test ambient]
+            if (std::isnan(x)) return;
             const uint32_t now = millis();
-            if (now - id(outputs_changed) < ${settle_s} * 1000UL) return;
-            if (!id(out_low).state && !id(out_high).state) {
-              // Lamp off: latch dark/bright with hysteresis.
-              if (x <= ${dark_enter_v}) id(amb_dark) = true;
-              else if (x >= ${dark_exit_v}) id(amb_dark) = false;
-              id(amb_valid) = true;
-              return;
+            if (id(amb_settling)) {
+              if (now - id(outputs_changed) < ${settle_ms}UL) return;
+              id(amb_settling) = false;
             }
-            if (id(light_mode) != 0) return;
-            // Auto light on: daylight shows as a sustained rise above the lamp-lit reading.
-            if (std::isnan(id(lit_ref)) || x < id(lit_ref)) id(lit_ref) = x;
-            if (x < id(lit_ref) + ${daylight_rise_v}) {
-              id(bright_run) = false;
-            } else if (!id(bright_run)) {
-              id(bright_run) = true;
-              id(bright_since) = now;
-            } else if (now - id(bright_since) >= ${daylight_confirm_s} * 1000UL) {
-              ESP_LOGI("lights", "daylight: %.2f V vs lamp-lit %.2f V -> auto light off", x, id(lit_ref));
-              id(amb_dark) = false;
-              id(bright_run) = false;
+            const bool lamp_off = !id(out_low).state && !id(out_high).state;
+            const float cfg_d = id(cfg_dark).state, cfg_h = id(cfg_hyst).state;
+            const float dark_v = cfg_d >= 0.0f && cfg_d <= 1.0f ? cfg_d : ${dark_v}f;
+            const float bright_v = dark_v + (cfg_h >= 0.0f && cfg_h <= 1.0f ? cfg_h : ${dark_hyst_v}f);
+
+            // Fast: median of 3 samples, compared with the brightest one of the last second.
+            const float r1 = id(amb_r1), r2 = id(amb_r2);
+            id(amb_r2) = r1;
+            id(amb_r1) = x;
+            const bool first = id(amb_rn) == 2;   // first median since the lamp changed
+            if (id(amb_rn) < 3) id(amb_rn)++;
+            if (id(amb_rn) >= 3) {
+              const float med = std::max(std::min(x, r1), std::min(std::max(x, r1), r2));
+              if (first) id(amb_m1) = id(amb_m2) = id(amb_m3) = id(amb_m4) = med;
+              const float peak = std::max(std::max(id(amb_m1), id(amb_m2)), std::max(id(amb_m3), id(amb_m4)));
+              if (lamp_off && med <= peak * ${drop_keep}f && peak >= dark_v &&
+                  (id(amb_dark) != 1 || peak >= bright_v)) {
+                ESP_LOGI("lights", "light fell from %.3f V to %.3f V", peak, med);
+                id(drop_block) = true;
+                id(drop_since) = now;
+                id(amb_n) = 0;       // the average starts again at the new light
+                id(amb_m1) = id(amb_m2) = id(amb_m3) = id(amb_m4) = med;
+              } else {
+                id(amb_m4) = id(amb_m3);
+                id(amb_m3) = id(amb_m2);
+                id(amb_m2) = id(amb_m1);
+                id(amb_m1) = med;
+              }
+              id(amb_med) = med;
             }
+
+            // Slow: average of about 10 s. Dark or bright is judged only while the lamp is off.
+            if (id(amb_n) < 40) id(amb_n)++;
+            id(amb_avg) += (x - id(amb_avg)) / id(amb_n);
+            if (!lamp_off || id(amb_n) < 4) return;
+            if (id(amb_avg) <= dark_v) id(amb_dark) = 1;
+            else if (id(amb_avg) >= bright_v) id(amb_dark) = 0;
+            else if (id(amb_dark) < 0) id(amb_dark) = 1;   // between the two after boot: dark, so it cannot stick at bright
+            // [end]
+
+  # Volts for tuning "Dark Threshold". Compare with it only while the lamp is off.
+  - platform: template
+    name: "Ambient Light Level"
+    id: ambient_light
+    unit_of_measurement: V
+    device_class: voltage
+    state_class: measurement
+    accuracy_decimals: 3
+    update_interval: 10s
+    lambda: |-
+      // [test ambient_level]
+      if (id(amb_n) < 4) return {};
+      return id(amb_avg);
+      // [end]
 
   - platform: wifi_signal
     name: "WiFi Signal"
@@ -247,7 +467,97 @@ sensor:
   - platform: uptime
     name: "Uptime"
 
+# Settings, changed in Home Assistant and stored in flash.
+number:
+  - platform: template
+    name: "Dark Threshold"
+    id: cfg_dark
+    icon: mdi:theme-light-dark
+    entity_category: config
+    unit_of_measurement: V
+    mode: box
+    min_value: 0.01
+    max_value: 0.6
+    step: 0.001
+    initial_value: ${dark_v}
+    restore_value: true
+    optimistic: true
+    on_value:
+      then:
+        - globals.set:          # judge again, also when the light is between the two limits
+            id: amb_dark
+            value: '-1'
+
+  - platform: template
+    name: "Dark Hysteresis"
+    id: cfg_hyst
+    icon: mdi:arrow-expand-vertical
+    entity_category: config
+    unit_of_measurement: V
+    mode: box
+    min_value: 0.002
+    max_value: 0.2
+    step: 0.001
+    initial_value: ${dark_hyst_v}
+    restore_value: true
+    optimistic: true
+    on_value:
+      then:
+        - globals.set:
+            id: amb_dark
+            value: '-1'
+
+  - platform: template
+    name: "Full Power From"
+    id: cfg_full_from
+    icon: mdi:clock-start
+    entity_category: config
+    unit_of_measurement: h
+    mode: box
+    min_value: 0
+    max_value: 24
+    step: 0.25
+    initial_value: ${full_from_h}
+    restore_value: true
+    optimistic: true
+
+  - platform: template
+    name: "Full Power Until"
+    id: cfg_full_until
+    icon: mdi:clock-end
+    entity_category: config
+    unit_of_measurement: h
+    mode: box
+    min_value: 0
+    max_value: 24
+    step: 0.25
+    initial_value: ${full_until_h}
+    restore_value: true
+    optimistic: true
+
+  - platform: template
+    name: "Light Hold Time"
+    id: cfg_hold
+    icon: mdi:timer-outline
+    entity_category: config
+    unit_of_measurement: min
+    mode: box
+    min_value: 2
+    max_value: 60
+    step: 1
+    initial_value: ${hold_min}
+    restore_value: true
+    optimistic: true
+
 switch:
+  - platform: template
+    name: "Light also when the room is bright"
+    id: cfg_when_bright
+    icon: mdi:brightness-7
+    entity_category: config
+    restore_mode: RESTORE_DEFAULT_OFF
+    optimistic: true
+
   - platform: gpio
     name: "Low LED Output"
     id: out_low
@@ -269,16 +579,19 @@ switch:
     lambda: return id(out_low).state;
     turn_on_action:
       - lambda: |-
-          id(manual_mask) = (id(out_low).state ? 1 : 0) | (id(out_high).state ? 2 : 0) | 1;
+          // [test ha_low_on]
+          id(lamp_level) = (id(out_high).state ? 2 : 0) | 1;
           id(light_mode) = 1;
-          id(mode_since) = id(last_presence) = millis();
+          id(mode_since) = id(last_active) = millis();
+          // [end]
       - script.execute: evaluate_lights
     turn_off_action:
       - lambda: |-
-          const int m = id(out_high).state ? 2 : 0;
-          id(manual_mask) = m;
-          id(light_mode) = m ? 1 : 2;
-          id(mode_since) = id(last_presence) = millis();
+          // [test ha_low_off]
+          id(lamp_level) = id(out_high).state ? 2 : 0;
+          id(light_mode) = id(lamp_level) ? 1 : 2;
+          id(mode_since) = id(last_active) = millis();
+          // [end]
       - script.execute: evaluate_lights
 
   - platform: template
@@ -287,34 +600,43 @@ switch:
     lambda: return id(out_high).state;
     turn_on_action:
       - lambda: |-
-          id(manual_mask) = (id(out_low).state ? 1 : 0) | (id(out_high).state ? 2 : 0) | 2;
+          // [test ha_high_on]
+          id(lamp_level) = (id(out_low).state ? 1 : 0) | 2;
           id(light_mode) = 1;
-          id(mode_since) = id(last_presence) = millis();
+          id(mode_since) = id(last_active) = millis();
+          // [end]
       - script.execute: evaluate_lights
     turn_off_action:
       - lambda: |-
-          const int m = id(out_low).state ? 1 : 0;
-          id(manual_mask) = m;
-          id(light_mode) = m ? 1 : 2;
-          id(mode_since) = id(last_presence) = millis();
+          // [test ha_high_off]
+          id(lamp_level) = id(out_low).state ? 1 : 0;
+          id(light_mode) = id(lamp_level) ? 1 : 2;
+          id(mode_since) = id(last_active) = millis();
+          // [end]
       - script.execute: evaluate_lights
 
 binary_sensor:
+  # The PIR pin itself: this is what switches the lamp on.
   - platform: gpio
-    name: "PIR Motion Sensor"
-    id: pir_presence
+    name: "PIR Motion Raw"
+    id: pir_pin
+    entity_category: diagnostic
     pin:
       number: GPIO0
       mode:
         input: true
-    filters:
-      - delayed_off: 5min
     on_press:
       then:
         - script.execute: evaluate_lights
     on_release:
       then:
         - script.execute: evaluate_lights
+
+  # Motion, held for "Light Hold Time" after the pin went low.
+  - platform: template
+    name: "PIR Motion Sensor"
+    id: pir_presence
+    lambda: return id(pir_held);
 
   - platform: gpio
     name: "Touch Override"
@@ -328,11 +650,31 @@ binary_sensor:
       - delayed_off: 150ms
     on_press:
       then:
-        - script.execute: handle_touch
+        - lambda: |-
+            // [test touch_press]
+            if (id(touch_lock)) return;
+            id(touch_down) = true;
+            id(touch_since) = millis();
+            id(touch_early) = id(auto_fresh);
+            // [end]
+        - script.execute: evaluate_lights
+    on_release:
+      then:
+        - lambda: |-
+            // [test touch_release]
+            if (!id(touch_down)) return;   // ignored, or already handled as a long touch
+            id(touch_down) = false;
+            id(touch_cmd) = millis() - id(touch_since) >= ${touch_long_ms}UL ? 2 : 1;
+            // [end]
+        - script.execute: evaluate_lights
 
   - platform: template
     name: "Ambient Dark"
-    lambda: return id(amb_dark);
+    lambda: |-
+      // [test ambient_dark]
+      if (id(amb_dark) < 0) return {};
+      return id(amb_dark) == 1;
+      // [end]
 
 text_sensor:
   - platform: template
