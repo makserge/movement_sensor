@@ -7,9 +7,21 @@ substitutions:
   day_bright_v: "0.048"
   night_dark_v: "0.025"       # otherwise: the ceiling light (0.031-0.036 V) counts as bright,
   night_bright_v: "0.029"     # everything off (0.018-0.022 V) as dark
-  full_from_h: "9"            # full power from this local time (9.5 = 09:30)...
-  full_until_h: "21"          # ...until this one; low power otherwise
-  hold_min: "8"               # lamp stays on this long after the last motion
+  # The day follows the sun. Morning starts before sunrise, within the two clock times;
+  # night starts after sunset, but not before a clock time. Hours, 5.5 is 05:30.
+  morning_before_h: "1"       # morning starts this long before sunrise...
+  morning_earliest_h: "5"     # ...but not earlier than this
+  morning_latest_h: "6"       # ...and not later than this
+  day_after_h: "1"            # day starts this long after sunrise
+  evening_before_h: "1"       # evening starts this long before sunset
+  night_after_h: "1.5"        # night starts this long after sunset...
+  night_earliest_h: "22"      # ...but not earlier than this
+  # How long the lamp stays on after the last motion, minutes. Full power by day and in
+  # the evening, low power in the morning and at night.
+  hold_morning_min: "5"
+  hold_day_min: "15"
+  hold_evening_min: "5"
+  hold_night_min: "2"
 
   # Where the sun is calculated for. ROUGH DEFAULT, the middle of Germany: put in your own
   # place. 100 km east or west move sunrise and sunset by about 6 minutes.
@@ -21,8 +33,9 @@ substitutions:
   drop_block_s: "20"          # no automatic switch-on this long after the ceiling light went off
   step_v: "0.008"             # a sudden change of the light is at least this big
   manual_on_idle_s: "1800"    # manual on ends after this long without motion
-  manual_off_idle_s: "900"    # manual off ends after this long without motion
-  manual_max_s: "14400"       # either manual mode ends after this long at the latest
+  manual_off_idle_s: "300"    # manual off ends after this long without motion...
+  manual_off_max_s: "3600"    # ...and after this long at the latest
+  manual_on_max_s: "14400"    # manual on ends after this long at the latest
   settle_ms: "1500"           # ignore the light sensor this long after the lamp changed
   # Touch. The input filters add 250 ms at the start and 150 ms at the end of a touch.
   touch_long_ms: "700"        # filtered length of a 0.8 s touch
@@ -120,6 +133,25 @@ globals:
     restore_value: no
     initial_value: 'false'
   - id: touch_done
+    type: uint32_t
+    restore_value: no
+    initial_value: '0'
+  # Sunrise and sunset of today, minutes after local midnight, and the hour they were
+  # calculated in.
+  - id: sun_key
+    type: int
+    restore_value: no
+    initial_value: '-1'
+  - id: rise_min
+    type: float
+    restore_value: no
+    initial_value: '420.0f'
+  - id: set_min
+    type: float
+    restore_value: no
+    initial_value: '1080.0f'
+  # The hold time of the last round, to notice that it got shorter.
+  - id: hold_was
     type: uint32_t
     restore_value: no
     initial_value: '0'
@@ -239,7 +271,47 @@ script:
           auto num = [](float v, float lo, float hi, float def) -> float {
             return v >= lo && v <= hi ? v : def;   // also catches NAN
           };
-          const uint32_t hold_ms = (uint32_t) (num(id(cfg_hold).state, 2.0f, 60.0f, ${hold_min}) * 60000.0f);
+
+          // Time of day. Clock: NTP, else Home Assistant. Without one the lamp uses low power
+          // and the evening hold time.
+          ESPTime t = id(sntp_time).now();
+          if (!t.is_valid()) t = id(ha_time).now();
+          const bool clock_ok = t.is_valid();
+          int period = -1;   // 0 = morning, 1 = day, 2 = evening, 3 = night
+          if (clock_ok) {
+            const int m = t.hour * 60 + t.minute;
+            if (id(sun_key) != t.day_of_year * 24 + t.hour) {
+              id(sun_key) = t.day_of_year * 24 + t.hour;
+              ESPTime midnight = t;
+              midnight.hour = midnight.minute = midnight.second = 0;
+              midnight.timestamp = t.timestamp - (t.hour * 3600 + t.minute * 60 + t.second);
+              const auto rise = id(sun_pos).sunrise(midnight, -0.833);
+              const auto set = id(sun_pos).sunset(midnight, -0.833);
+              const float now_min = m + t.second / 60.0f;
+              id(rise_min) = rise ? now_min + (rise->timestamp - t.timestamp) / 60.0f : 420.0f;
+              id(set_min) = set ? now_min + (set->timestamp - t.timestamp) / 60.0f : 1080.0f;
+            }
+            auto hours = [&num](float v, float hi, float def) -> float { return num(v, 0.0f, hi, def) * 60.0f; };
+            const float morning = std::min(
+                std::max(id(rise_min) - hours(id(cfg_morning_before).state, 6.0f, ${morning_before_h}),
+                         hours(id(cfg_morning_earliest).state, 12.0f, ${morning_earliest_h})),
+                hours(id(cfg_morning_latest).state, 12.0f, ${morning_latest_h}));
+            const float day = id(rise_min) + hours(id(cfg_day_after).state, 6.0f, ${day_after_h});
+            const float evening = id(set_min) - hours(id(cfg_evening_before).state, 6.0f, ${evening_before_h});
+            float night = std::max(id(set_min) + hours(id(cfg_night_after).state, 6.0f, ${night_after_h}),
+                                   hours(id(cfg_night_earliest).state, 24.0f, ${night_earliest_h}));
+            // Minutes since the start of the morning, so that a night after midnight works too.
+            const float since = m >= morning ? m - morning : m + 1440.0f - morning;
+            if (since >= night - morning) period = 3;
+            else if (since < day - morning) period = 0;
+            else if (since < evening - morning) period = 1;
+            else period = 2;
+          }
+          const float hold_set = period == 0   ? num(id(cfg_hold_morning).state, 1.0f, 60.0f, ${hold_morning_min})
+                                 : period == 1 ? num(id(cfg_hold_day).state, 1.0f, 60.0f, ${hold_day_min})
+                                 : period == 3 ? num(id(cfg_hold_night).state, 1.0f, 60.0f, ${hold_night_min})
+                                               : num(id(cfg_hold_evening).state, 1.0f, 60.0f, ${hold_evening_min});
+          const uint32_t hold_ms = (uint32_t) (hold_set * 60000.0f);
 
           // Motion is the PIR pin being high, not an edge: steady motion gives no new edge.
           const bool motion = id(pir_pin).state;
@@ -255,17 +327,8 @@ script:
           if (id(auto_fresh) && now - id(fresh_since) >= ${touch_early_ms}UL) id(auto_fresh) = false;
           if (id(touch_lock) && now - id(touch_done) >= ${touch_lock_ms}UL) id(touch_lock) = false;
 
-          // Level for this time of day. Clock: NTP, else Home Assistant, else low.
-          ESPTime t = id(sntp_time).now();
-          if (!t.is_valid()) t = id(ha_time).now();
-          const bool clock_ok = t.is_valid();
-          int level_now = 1;
-          if (clock_ok) {
-            const int m = t.hour * 60 + t.minute;
-            const int from = (int) (num(id(cfg_full_from).state, 0.0f, 24.0f, ${full_from_h}) * 60.0f + 0.5f);
-            const int until = (int) (num(id(cfg_full_until).state, 0.0f, 24.0f, ${full_until_h}) * 60.0f + 0.5f);
-            if (from <= until ? (m >= from && m < until) : (m >= from || m < until)) level_now = 3;
-          }
+          // Level for this time of day: full by day and in the evening.
+          const int level_now = period == 1 || period == 2 ? 3 : 1;
 
           // Touch. A long one acts while the finger is still there.
           if (id(touch_down) && now - id(touch_since) >= ${touch_long_ms}UL) {
@@ -304,18 +367,26 @@ script:
             id(touch_done) = now;
           }
 
+          // A shorter time (next period, changed setting) must not switch a lit lamp off in one
+          // step: it gets the warning first.
+          if (hold_ms < id(hold_was) && id(light_mode) == 0 && id(lamp_level) != 0 &&
+              now - id(last_active) > hold_ms - ${warn_s} * 1000UL) {
+            id(last_active) = now - (hold_ms - ${warn_s} * 1000UL);
+          }
+          id(hold_was) = hold_ms;
+
           // End of the manual modes. After the longest time a lit lamp goes on as an automatic one.
           const uint32_t idle = now - id(last_active);
           if (id(light_mode) == 1) {
             const bool gone = idle >= ${manual_on_idle_s} * 1000UL && idle >= hold_ms;
             if (gone) id(lamp_level) = 0;
-            if (gone || now - id(mode_since) >= ${manual_max_s} * 1000UL) {
+            if (gone || now - id(mode_since) >= ${manual_on_max_s} * 1000UL) {
               ESP_LOGI("lights", "manual on ended -> auto");
               id(light_mode) = 0;
               id(lit_no_clock) = false;
             }
           } else if (id(light_mode) == 2) {
-            if (idle >= ${manual_off_idle_s} * 1000UL || now - id(mode_since) >= ${manual_max_s} * 1000UL) {
+            if (idle >= ${manual_off_idle_s} * 1000UL || now - id(mode_since) >= ${manual_off_max_s} * 1000UL) {
               ESP_LOGI("lights", "manual off ended -> auto");
               id(light_mode) = 0;
             }
@@ -397,6 +468,8 @@ script:
           if (id(light_mode_text).state != MODES[id(light_mode)])
             id(light_mode_text).publish_state(MODES[id(light_mode)]);
           if (id(light_reason).state != why) id(light_reason).publish_state(why);
+          static const char *const PERIODS[] = {"no clock", "morning", "day", "evening", "night"};
+          if (id(day_period).state != PERIODS[period + 1]) id(day_period).publish_state(PERIODS[period + 1]);
           // [end]
 
 sensor:
@@ -574,44 +647,156 @@ number:
             value: '-1'
 
   - platform: template
-    name: "Full Power From"
-    id: cfg_full_from
+    name: "Hold Time Morning"
+    id: cfg_hold_morning
+    icon: mdi:timer-outline
+    entity_category: config
+    unit_of_measurement: min
+    mode: box
+    min_value: 1
+    max_value: 60
+    step: 1
+    initial_value: ${hold_morning_min}
+    restore_value: true
+    optimistic: true
+
+  - platform: template
+    name: "Hold Time Day"
+    id: cfg_hold_day
+    icon: mdi:timer-outline
+    entity_category: config
+    unit_of_measurement: min
+    mode: box
+    min_value: 1
+    max_value: 60
+    step: 1
+    initial_value: ${hold_day_min}
+    restore_value: true
+    optimistic: true
+
+  - platform: template
+    name: "Hold Time Evening"
+    id: cfg_hold_evening
+    icon: mdi:timer-outline
+    entity_category: config
+    unit_of_measurement: min
+    mode: box
+    min_value: 1
+    max_value: 60
+    step: 1
+    initial_value: ${hold_evening_min}
+    restore_value: true
+    optimistic: true
+
+  - platform: template
+    name: "Hold Time Night"
+    id: cfg_hold_night
+    icon: mdi:timer-outline
+    entity_category: config
+    unit_of_measurement: min
+    mode: box
+    min_value: 1
+    max_value: 60
+    step: 1
+    initial_value: ${hold_night_min}
+    restore_value: true
+    optimistic: true
+
+  - platform: template
+    name: "Morning Before Sunrise"
+    id: cfg_morning_before
+    icon: mdi:weather-sunset-up
+    entity_category: config
+    unit_of_measurement: h
+    mode: box
+    min_value: 0
+    max_value: 6
+    step: 0.25
+    initial_value: ${morning_before_h}
+    restore_value: true
+    optimistic: true
+
+  - platform: template
+    name: "Morning Earliest"
+    id: cfg_morning_earliest
     icon: mdi:clock-start
     entity_category: config
     unit_of_measurement: h
     mode: box
     min_value: 0
-    max_value: 24
+    max_value: 12
     step: 0.25
-    initial_value: ${full_from_h}
+    initial_value: ${morning_earliest_h}
     restore_value: true
     optimistic: true
 
   - platform: template
-    name: "Full Power Until"
-    id: cfg_full_until
+    name: "Morning Latest"
+    id: cfg_morning_latest
     icon: mdi:clock-end
+    entity_category: config
+    unit_of_measurement: h
+    mode: box
+    min_value: 0
+    max_value: 12
+    step: 0.25
+    initial_value: ${morning_latest_h}
+    restore_value: true
+    optimistic: true
+
+  - platform: template
+    name: "Day After Sunrise"
+    id: cfg_day_after
+    icon: mdi:white-balance-sunny
+    entity_category: config
+    unit_of_measurement: h
+    mode: box
+    min_value: 0
+    max_value: 6
+    step: 0.25
+    initial_value: ${day_after_h}
+    restore_value: true
+    optimistic: true
+
+  - platform: template
+    name: "Evening Before Sunset"
+    id: cfg_evening_before
+    icon: mdi:weather-sunset-down
+    entity_category: config
+    unit_of_measurement: h
+    mode: box
+    min_value: 0
+    max_value: 6
+    step: 0.25
+    initial_value: ${evening_before_h}
+    restore_value: true
+    optimistic: true
+
+  - platform: template
+    name: "Night After Sunset"
+    id: cfg_night_after
+    icon: mdi:weather-night
+    entity_category: config
+    unit_of_measurement: h
+    mode: box
+    min_value: 0
+    max_value: 6
+    step: 0.25
+    initial_value: ${night_after_h}
+    restore_value: true
+    optimistic: true
+
+  - platform: template
+    name: "Night Earliest"
+    id: cfg_night_earliest
+    icon: mdi:clock-outline
     entity_category: config
     unit_of_measurement: h
     mode: box
     min_value: 0
     max_value: 24
     step: 0.25
-    initial_value: ${full_until_h}
-    restore_value: true
-    optimistic: true
-
-  - platform: template
-    name: "Light Hold Time"
-    id: cfg_hold
-    icon: mdi:timer-outline
-    entity_category: config
-    unit_of_measurement: min
-    mode: box
-    min_value: 2
-    max_value: 60
-    step: 1
-    initial_value: ${hold_min}
+    initial_value: ${night_earliest_h}
     restore_value: true
     optimistic: true
 
@@ -699,7 +884,7 @@ binary_sensor:
       then:
         - script.execute: evaluate_lights
 
-  # Motion, held for "Light Hold Time" after the pin went low.
+  # Motion, held for the hold time of the period after the pin went low.
   - platform: template
     name: "PIR Motion Sensor"
     id: pir_presence
@@ -752,4 +937,9 @@ text_sensor:
   - platform: template
     name: "Light Reason"
     id: light_reason
+    update_interval: never
+
+  - platform: template
+    name: "Day Period"
+    id: day_period
     update_interval: never

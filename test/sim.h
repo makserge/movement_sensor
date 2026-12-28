@@ -29,11 +29,26 @@ struct Text {
 struct ESPTime {
   uint8_t second = 0, minute = 0, hour = 0;
   bool valid = false;
+  int day_of_year = 1;
+  int64_t timestamp = 0;       // here: local seconds
   bool is_valid() const { return valid; }
 };
 struct Clock { ESPTime t; ESPTime now() const { return t; } };
 
-struct Sun { double degrees = -20; double elevation() const { return degrees; } };
+struct Sun {
+  double degrees = -20;
+  double rise_h = 8.0, set_h = 16.5;   // local hours; negative: the sun does not rise or set
+  double elevation() const { return degrees; }
+  static std::optional<ESPTime> at(ESPTime date, double h) {
+    if (h < 0) return std::nullopt;
+    // Like the real one: asked from any later moment than midnight, it may answer for tomorrow.
+    if (date.timestamp % 86400) date.timestamp += 86400 - date.timestamp % 86400;
+    date.timestamp += (int64_t) (h * 3600);
+    return date;
+  }
+  std::optional<ESPTime> sunrise(ESPTime date, double) const { return at(date, rise_h); }
+  std::optional<ESPTime> sunset(ESPTime date, double) const { return at(date, set_h); }
+};
 
 #include "logic.h"
 
@@ -55,7 +70,17 @@ struct Board : Logic {
   bool touch = false;          // filtered touch input
   int ons = 0;                 // off -> lit
 
-  Board(double hour, uint32_t boot_ms) : boot(boot_ms), day_s(hour * 3600) { stamp(); }
+  // Most tests are about other things than the hold times: they use 8 min all day.
+  // defaults() puts the values of the YAML back.
+  Board(double hour, uint32_t boot_ms) : boot(boot_ms), day_s(hour * 3600) { holds(8); stamp(); }
+  void holds(float min) {
+    cfg_hold_morning.state = cfg_hold_day.state = cfg_hold_evening.state = cfg_hold_night.state = min;
+  }
+  void defaults() {
+    const Logic d;
+    cfg_hold_morning = d.cfg_hold_morning; cfg_hold_day = d.cfg_hold_day;
+    cfg_hold_evening = d.cfg_hold_evening; cfg_hold_night = d.cfg_hold_night;
+  }
 
   int out() const { return (out_low.state ? 1 : 0) | (out_high.state ? 2 : 0); }
   void stamp() {
@@ -63,6 +88,8 @@ struct Board : Logic {
     const int s = (int) std::fmod(day_s + t / 1000.0, 86400.0);
     ESPTime v;
     v.hour = s / 3600; v.minute = s / 60 % 60; v.second = s % 60; v.valid = true;
+    v.timestamp = (int64_t) (day_s + t / 1000.0);
+    v.day_of_year = (int) (v.timestamp / 86400) + 1;
     sntp_time.t = ntp ? v : ESPTime();
     ha_time.t = ha ? v : ESPTime();
   }

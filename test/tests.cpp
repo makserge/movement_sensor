@@ -44,20 +44,20 @@ TEST(dark_and_motion_day_is_full_at_once) {
   CHECK(b.light_reason.state == "auto: dark, low + high");
 }
 TEST(dark_and_motion_night_is_low) {
-  for (double h : {0.0, 3.0, 7.5, 8.9, 21.01, 23.5}) CHECK(lit(h, boot).out() == LOW);
-  for (double h : {9.01, 12.0, 18.0, 20.9}) CHECK(lit(h, boot).out() == FULL);
+  for (double h : {0.0, 3.0, 7.5, 8.9, 22.01, 23.5}) CHECK(lit(h, boot).out() == LOW);
+  for (double h : {9.01, 12.0, 18.0, 21.9}) CHECK(lit(h, boot).out() == FULL);
 }
 TEST(level_edges) {
   CHECK(lit(9.0 - 6.0 / 3600, boot).out() == LOW);     // 08:59:59
   CHECK(lit(9.0 - 5.0 / 3600, boot).out() == FULL);    // 09:00:00
-  CHECK(lit(21.0 - 6.0 / 3600, boot).out() == FULL);   // 20:59:59
-  CHECK(lit(21.0 - 5.0 / 3600, boot).out() == LOW);    // 21:00:00
+  CHECK(lit(22.0 - 6.0 / 3600, boot).out() == FULL);   // 21:59:59
+  CHECK(lit(22.0 - 5.0 / 3600, boot).out() == LOW);    // 22:00:00
 }
-TEST(level_stays_across_9_and_21) {
+TEST(level_stays_across_period_edges) {
   Board a = lit(8.95, boot);
   a.run(1200);
   CHECK(a.out() == LOW && a.out_low.writes == 1 && a.out_high.writes == 0);
-  Board c = lit(20.95, boot);
+  Board c = lit(21.95, boot);
   c.run(1200);
   CHECK(c.out() == FULL && c.out_high.writes == 1);
 }
@@ -320,28 +320,28 @@ TEST(long_touch_swaps) {
   b.run(490);
   CHECK(b.out() == OFF);     // still an automatic lamp
 }
-TEST(manual_off_until_15_min_without_motion) {
+TEST(manual_off_until_5_min_without_motion) {
   Board b = lit(12, boot);
   b.run(5);
   b.tap();
   CHECK(b.out() == OFF);
   b.run(1200);
   b.pir(false);
-  b.run(600);
+  b.run(200);
   b.pulse();
   CHECK(b.out() == OFF);
-  b.run(899);
+  b.run(299);
   CHECK(b.light_mode == MAN_OFF);
   b.run(2);
   CHECK(b.light_mode == AUTO && b.out() == OFF);
   b.pir(true);
   CHECK(b.out() == FULL);
 }
-TEST(manual_off_4_h_limit) {
+TEST(manual_off_1_h_limit) {
   Board b = lit(12, boot);
   b.run(5);
   b.tap();
-  b.run(4 * 3600 - 2);
+  b.run(3600 - 2);
   CHECK(b.light_mode == MAN_OFF && b.ons == 1);
   b.run(4);
   CHECK(b.light_mode == AUTO && b.out() == FULL);
@@ -650,12 +650,14 @@ TEST(threshold_is_a_setting) {
 TEST(broken_settings_fall_back) {
   Board b(12, boot);
   b.cfg_day_dark.state = b.cfg_day_bright.state = b.cfg_night_dark.state = b.cfg_night_bright.state = NAN;
-  b.cfg_hold.state = NAN;
-  b.cfg_full_from.state = b.cfg_full_until.state = NAN;
+  b.holds(NAN);
+  b.cfg_morning_before.state = b.cfg_morning_earliest.state = b.cfg_morning_latest.state = NAN;
+  b.cfg_day_after.state = b.cfg_evening_before.state = NAN;
+  b.cfg_night_after.state = b.cfg_night_earliest.state = NAN;
   b.run(5);
   b.pulse();
-  CHECK(b.out() == FULL);
-  b.run(478);
+  CHECK(b.out() == FULL && b.day_period.state == "day");
+  b.run(15 * 60 - 2);        // 15 min, the YAML value for the day
   CHECK(b.out() == LOW);
   b.run(3);
   CHECK(b.out() == OFF);
@@ -679,26 +681,124 @@ TEST(published_light) {
 
 // ---- Settings ----
 
-TEST(hours_and_hold_settings) {
-  Board b = ready(7.3, boot);
-  b.cfg_full_from.state = 7.25f;
-  b.cfg_hold.state = 3;
-  b.pulse();
-  CHECK(b.out() == FULL);
-  b.run(134);
+// Periods for the stand-in sun: morning 06:00, day 09:00, evening 15:30, night 22:00.
+TEST(hold_time_follows_the_period) {
+  const struct { double hour; const char *period; int min, level; } rows[] = {
+      {7, "morning", 5, LOW}, {12, "day", 15, FULL}, {18, "evening", 5, FULL}, {23, "night", 2, LOW}};
+  for (auto &r : rows) {
+    Board b(r.hour, boot);
+    b.defaults();
+    b.run(5);
+    b.pulse(1);
+    CHECK(b.day_period.state == r.period && b.out() == r.level);
+    b.run(r.min * 60 - 3);
+    CHECK(b.out() != OFF);
+    b.run(5);
+    CHECK(b.out() == OFF);
+  }
+}
+static std::string period_at(double hour, uint32_t boot, double rise, double set) {
+  Board b(hour, boot);
+  b.sun_pos.rise_h = rise;
+  b.sun_pos.set_h = set;
+  b.run(1);
+  return b.day_period.state;
+}
+TEST(periods_follow_sunrise_and_sunset) {
+  // December: rise 08:06, set 16:24. Morning is held back to 06:00, night to 22:00.
+  CHECK(period_at(5.9, boot, 8.1, 16.4) == "night");
+  CHECK(period_at(6.05, boot, 8.1, 16.4) == "morning");
+  CHECK(period_at(9.05, boot, 8.1, 16.4) == "morning");
+  CHECK(period_at(9.15, boot, 8.1, 16.4) == "day");
+  CHECK(period_at(15.35, boot, 8.1, 16.4) == "day");
+  CHECK(period_at(15.45, boot, 8.1, 16.4) == "evening");
+  CHECK(period_at(21.9, boot, 8.1, 16.4) == "evening");
+  CHECK(period_at(22.05, boot, 8.1, 16.4) == "night");
+  // June: rise 05:05, set 21:15. Morning not before 05:00, night 1.5 h after sunset.
+  CHECK(period_at(4.9, boot, 5.08, 21.25) == "night");
+  CHECK(period_at(5.05, boot, 5.08, 21.25) == "morning");
+  CHECK(period_at(6.15, boot, 5.08, 21.25) == "day");
+  CHECK(period_at(20.15, boot, 5.08, 21.25) == "day");
+  CHECK(period_at(20.3, boot, 5.08, 21.25) == "evening");
+  CHECK(period_at(22.7, boot, 5.08, 21.25) == "evening");
+  CHECK(period_at(22.8, boot, 5.08, 21.25) == "night");
+}
+TEST(night_may_start_after_midnight) {
+  CHECK(period_at(0.5, boot, 5.0, 23.5) == "evening");
+  CHECK(period_at(1.1, boot, 5.0, 23.5) == "night");
+}
+TEST(no_sunrise_or_sunset_uses_7_and_18) {
+  CHECK(period_at(12, boot, -1, -1) == "day");
+  CHECK(period_at(17.1, boot, -1, -1) == "evening");
+}
+TEST(period_settings) {
+  Board b(16, boot);
+  b.run(1);
+  CHECK(b.day_period.state == "evening");
+  b.cfg_evening_before.state = 0;
+  b.run(1);
+  CHECK(b.day_period.state == "day");
+  b.cfg_night_earliest.state = 15; b.cfg_night_after.state = 0;
+  b.cfg_evening_before.state = 1;
+  b.run(1);
+  CHECK(b.day_period.state == "evening");   // night starts at sunset, 16:30
+  b.cfg_hold_evening.state = 3;
+  b.pir(true);
+  b.pir(false);
+  b.run(3 * 60 - 46);
   CHECK(b.out() == FULL);
   b.run(2);
   CHECK(b.out() == LOW);
-  b.run(45);
+  b.run(46);
   CHECK(b.out() == OFF);
-  Board n = ready(1, boot);  // window over midnight
-  n.cfg_full_from.state = 20; n.cfg_full_until.state = 2;
-  n.pir(true);
-  CHECK(n.out() == FULL);
-  Board e = ready(12, boot); // equal: never full
-  e.cfg_full_from.state = e.cfg_full_until.state = 12;
-  e.pir(true);
-  CHECK(e.out() == LOW);
+}
+TEST(sun_times_are_renewed) {
+  Board b(12, boot);
+  b.run(1);
+  CHECK(b.day_period.state == "day");
+  b.sun_pos.set_h = 12.5;          // taken up with the next hour
+  b.run(60);
+  CHECK(b.day_period.state == "day");
+  b.run(3600);
+  CHECK(b.day_period.state == "evening");
+}
+TEST(hold_time_changes_under_a_lit_lamp) {
+  Board b(21.9, boot);             // 21:54, evening: 5 min
+  b.defaults();
+  b.run(5);
+  b.pulse(1);
+  CHECK(b.out() == FULL);
+  b.run(4 * 60);
+  CHECK(b.out() != OFF);
+  b.run(2 * 60 + 10);              // night by now: 2 min, long over
+  CHECK(b.out() == OFF);
+}
+TEST(shorter_time_warns_before_off) {
+  Board b(15.5 - 480.0 / 3600, boot);   // 15:22, day: 15 min
+  b.defaults();
+  b.run(5);
+  b.pulse(1);
+  CHECK(b.out() == FULL);
+  b.run(470);                          // still day
+  CHECK(b.out() == FULL);
+  b.run(10);                           // evening, 8 min without motion, 5 are allowed
+  CHECK(b.out() == LOW && b.light_reason.state == "auto: no motion, switching off soon");
+  b.run(35);
+  CHECK(b.out() == LOW);
+  b.run(10);
+  CHECK(b.out() == OFF);
+}
+TEST(no_clock_uses_the_evening_time) {
+  Board b(12, boot);
+  b.defaults();
+  b.ntp = b.ha = false;
+  b.run(5);
+  b.pulse(1);
+  CHECK(b.out() == LOW && b.day_period.state == "no clock");
+  b.run(5 * 60 - 3);
+  CHECK(b.out() == LOW);
+  b.run(5);
+  CHECK(b.out() == OFF);
 }
 
 // ---- Clock, Home Assistant ----

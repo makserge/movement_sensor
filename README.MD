@@ -16,7 +16,7 @@ in `schematics/movement_sensor/`.
 | Function         | Pin    | Component                                 | Notes |
 |------------------|--------|-------------------------------------------|-------|
 | Ambient light    | GPIO3  | Photodiode (D1) + 470 kΩ (R5)             | ADC, 0 dB attenuation (reads up to about 0.75 V). Voltage rises with light; about 0.02 V in the dark. Salvaged from a night-light, part number unknown; the schematic uses a BP104 symbol as a stand-in |
-| PIR sensor       | GPIO0  | AM312 mini PIR module (J7)                | Digital input, no internal pull resistor set. "PIR Motion Raw" is the pin itself, "PIR Motion Sensor" stays on for the hold time (8 min) after it |
+| PIR sensor       | GPIO0  | AM312 mini PIR module (J7)                | Digital input, no internal pull resistor set. "PIR Motion Raw" is the pin itself, "PIR Motion Sensor" stays on for the hold time of the period after it |
 | Touch            | GPIO1  | TTP223 capacitive touch module (J8)       | Digital input, no internal pull resistor set, debounced. Mounted directly behind the enclosure wall |
 | Low LED channel  | GPIO8  | AQH3223 opto-triac (U2) via 150 Ω (R1)    | Switches mains to a second 5 V AC-DC module (PS2), whose output powers LED1. GPIO8 is a strapping pin; the SuperMini's onboard LED on it is active-low, so it is lit while the low channel is off |
 | High LED channel | GPIO10 | AQH3223 opto-triac (U4) via 150 Ω (R2)    | Switches mains directly to LED2 |
@@ -79,16 +79,32 @@ the settings, and is the fallback clock if NTP cannot be reached.
 
 | Situation | Lamp |
 |---|---|
-| Dark and motion, 09:00-21:00 | full power (both channels) |
-| Dark and motion, other hours or clock not set | low power (low channel) |
-| Already on | keeps its level, also when the hour or the daylight changes |
-| No motion for 8 min | off; at full power the last 45 s are low, as a warning |
-| Motion or a touch during the warning | full power again, another 8 min |
+| Dark and motion, day or evening | full power (both channels) |
+| Dark and motion, morning, night or clock not set | low power (low channel) |
+| Already on | keeps its level, also when the period or the daylight changes |
+| No motion for the time of the period (below) | off; at full power the last 45 s are low, as a warning |
+| Motion or a touch during the warning | full power again, for the whole time again |
 | The ceiling light goes off | waits 20 s, then comes on only if there is motion |
-| Short touch | on (level for the hour) or off |
+| Short touch | on (level for the period) or off |
 | Long touch (0.8 s) | swaps low and full; if the lamp is off, switches it on at the other level |
-| Switched off by hand | stays off until nobody has moved for 15 min (4 h at most) |
+| Switched off by hand | stays off until nobody has moved for 5 min (1 h at most) |
 | Switched on by hand | stays on until nobody has moved for 30 min (after 4 h it goes on as an automatic lamp) |
+
+### Periods of the day
+
+They follow sunrise and sunset at `latitude` / `longitude`.
+
+| Period | From | Stays on without motion | Level |
+|---|---|---|---|
+| Morning | 1 h before sunrise, not before 05:00 and not after 06:00 | 5 min | low |
+| Day | 1 h after sunrise | 15 min | full |
+| Evening | 1 h before sunset | 5 min | full |
+| Night | 1.5 h after sunset, not before 22:00 | 2 min | low |
+
+All these times are settings in Home Assistant. "Day Period" shows the
+period the lamp is in. When a period with a shorter time begins, a lamp
+that has already waited longer gets the 45 s warning and then goes off. Without a valid clock the
+lamp uses low power and the evening time.
 
 Details:
 
@@ -125,13 +141,13 @@ Details:
 
 | What you do | What happens |
 |---|---|
-| Short touch, lamp off | switches it on at the level for the hour: both channels from 09:00 to 21:00, only the low channel otherwise |
+| Short touch, lamp off | switches it on at the level for the period: both channels by day and in the evening, only the low channel otherwise |
 | Short touch, lamp on | switches it off, both channels |
 | Hold for about a second (0.8 s), lamp on | swaps the level: low becomes full, full becomes low |
 | Hold for about a second, lamp off | switches it on at the other level than a short touch would |
 
-Holding is for the cases where the hour gives the wrong level, for
-example when you want full light in the evening. A touch also works when
+Holding is for the cases where the period gives the wrong level, for
+example when you want full light at night. A touch also works when
 the room is bright. How long the lamp then stays on or off is in the
 table above under "by hand".
 
@@ -145,8 +161,11 @@ YAML no longer apply to them.
 |---|---|---|
 | Day Dark Limit / Day Bright Limit | 0.040 / 0.048 V | sun above the horizon: dark at or below the first, bright at or above the second |
 | Night Dark Limit / Night Bright Limit | 0.025 / 0.029 V | the same for the rest of the time |
-| Full Power From / Until | 9 / 21 | local hours; 9.5 is 09:30. The same number twice means never full |
-| Light Hold Time | 8 min | time without motion before the lamp goes off |
+| Hold Time Morning / Day / Evening / Night | 5 / 15 / 5 / 2 min | time without motion before the lamp goes off |
+| Morning Before Sunrise, Morning Earliest, Morning Latest | 1 h, 05:00, 06:00 | start of the morning. Hours, 5.5 is 05:30 |
+| Day After Sunrise | 1 h | start of the day |
+| Evening Before Sunset | 1 h | start of the evening |
+| Night After Sunset, Night Earliest | 1.5 h, 22:00 | start of the night |
 | Light also when the room is bright | off | on: the day limits apply at night too, so the lamp also comes on with the ceiling light. In good daylight it still stays off |
 
 The other timings are `substitutions` at the top of the YAML.
@@ -239,3 +258,61 @@ with small stand-ins for ESPHome and runs it against a simulated clock,
 PIR, light sensor and finger. It needs Python 3 and `clang++` (or set
 `CXX`). It does not check the YAML against ESPHome; for that, run
 `esphome config` or compile it as described above.
+
+## First setup, step by step
+
+Settings and sensors are on the device page in Home Assistant: Settings →
+Devices & services → ESPHome → Movement Sensor. The limits and times are
+under "Configuration", "PIR Motion Raw" is under "Diagnostic". Changes
+work at once, without flashing.
+
+### 1. Install the firmware
+
+1. Open the ESPHome dashboard, then "Edit" on the lamp's card.
+2. Replace the whole text with `config/esphome/esphome-web-889c5c.yaml`.
+3. Put your own place into `latitude` and `longitude` at the top.
+4. Save, then Install → Wirelessly, and wait for the device to come back.
+
+Settings of an older firmware (such as "Light Hold Time") may stay behind
+as unavailable entities; delete them.
+
+### 2. Check the time and the period
+
+"Day Period" must show morning, day, evening or night as in the table
+under "Periods of the day". "no clock" means that neither NTP nor Home
+Assistant has given the time yet.
+
+### 3. Set the light limits
+
+Read "Ambient Light Level" only while the lamp is off, a minute after the
+light in the room has changed.
+
+1. In the evening with everything off, note the value (for example 0.020 V).
+2. Switch on the ceiling light and note it again (for example 0.033 V).
+3. "Night Dark Limit": a little above the first value (0.025).
+   "Night Bright Limit": a little below the second (0.029).
+4. On a dull day, when you would want the lamp, note the value. Set "Day
+   Dark Limit" to it or slightly above, "Day Bright Limit" 0.008 higher.
+
+### 4. Try it
+
+| Do | Expect |
+|---|---|
+| Walk in while it is dark | the lamp comes on; low in the morning and at night |
+| Leave the room | it goes off after the time of the period |
+| Touch it off, stay | "Light Reason": manual off |
+| Then stay away for 5 minutes | it works by itself again |
+| Switch the ceiling light on at night, walk in | it stays off ("auto: bright") |
+
+### 5. Adjust
+
+| Problem | Change |
+|---|---|
+| Goes off while you are there | longer "Hold Time" for that period |
+| Does not come on although it is dark | raise the dark limit of that time (step 3) |
+| Comes on with the ceiling light on at night | lower "Night Dark Limit" |
+| Low power starts too early or too late | "Night Earliest", "Night After Sunset" |
+
+"Light Reason" says why the lamp is on or off. If something is wrong,
+export "Light Reason", "Day Period", "Ambient Light Level" and "PIR Motion
+Raw" from the History page.
