@@ -113,7 +113,7 @@ Details:
 - **A short touch in the first 2 s** after the lamp came on by itself is
   ignored. You were reaching for the switch in the dark. A short touch
   acts when the finger leaves, a long one while it is still there.
-  Another touch within 1.5 s of the last one is ignored.
+  Another touch within 0.5 s of the last one is ignored.
 - **Dark or bright** is judged only while the lamp is off, from a 10 s
   average. There are two pairs of limits. By day (sun above the horizon)
   the lamp also comes on at dusk and on dull days. At night the ceiling

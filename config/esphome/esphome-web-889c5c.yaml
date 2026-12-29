@@ -40,7 +40,7 @@ substitutions:
   # Touch. The input filters add 250 ms at the start and 150 ms at the end of a touch.
   touch_long_ms: "700"        # filtered length of a 0.8 s touch
   touch_early_ms: "2250"      # 2 s after an automatic change (+ filter) a short touch is ignored
-  touch_lock_ms: "1500"       # a new touch this soon after the last one is ignored
+  touch_lock_ms: "500"        # a new touch this soon after the last one is ignored
 
 esphome:
   name: esphome-web-889c5c
